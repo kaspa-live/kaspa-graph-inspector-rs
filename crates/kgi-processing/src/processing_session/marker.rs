@@ -117,9 +117,11 @@ impl LifecycleMarker {
         if self.state != MarkerState::AwaitingCatchup {
             return Err(MarkerHandoffError::InvalidState);
         }
-        self.send(MarkerCommand::Catchup)?;
-        self.state = MarkerState::AwaitingLive;
-        Ok(())
+        let result = self.send(MarkerCommand::Catchup);
+        if matches!(result, Ok(()) | Err(MarkerHandoffError::ReceiverClosed)) {
+            self.state = MarkerState::AwaitingLive;
+        }
+        result
     }
 
     /// Reliably accepts the session's exact-once Live command after Catchup.
@@ -127,9 +129,11 @@ impl LifecycleMarker {
         if self.state != MarkerState::AwaitingLive {
             return Err(MarkerHandoffError::InvalidState);
         }
-        self.send(MarkerCommand::Live)?;
-        self.state = MarkerState::Complete;
-        Ok(())
+        let result = self.send(MarkerCommand::Live);
+        if matches!(result, Ok(()) | Err(MarkerHandoffError::ReceiverClosed)) {
+            self.state = MarkerState::Complete;
+        }
+        result
     }
 
     /// Consumes the worker, drains accepted commands, and joins its task.
@@ -304,6 +308,7 @@ mod tests {
         marker.publish_catchup().expect("local handoff precedes receiver-closure observation");
         marker.commands.closed().await;
         assert_eq!(marker.publish_live(), Err(MarkerHandoffError::ReceiverClosed));
+        assert_eq!(marker.publish_live(), Err(MarkerHandoffError::InvalidState));
         marker.shutdown().await.expect("marker shutdown");
     }
 }

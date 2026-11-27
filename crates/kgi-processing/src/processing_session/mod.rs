@@ -11,12 +11,18 @@ use kgi_model::{
     block::PersistedBlock,
     lifecycle::{Component, ComponentFault, RecoveryMode},
 };
-use kgi_node::{error::NodeError, rpc::ValidatedRpcClient};
+use kgi_node::{
+    error::NodeError,
+    rpc::{NotificationChannels, NotificationFault, ValidatedRpcClient},
+};
 use kgi_storage::generation::ValidatedDbClient;
 use tokio::sync::mpsc;
 
 use self::{
-    error::{block_control, invalid_lifecycle, managed_component_unavailable, unexpected_worker_termination, vspc_control},
+    error::{
+        block_control, invalid_lifecycle, managed_component_unavailable, marker_handoff, notification_fault, premature_catchup,
+        synchronization_control, unexpected_worker_termination, vspc_control,
+    },
     marker::{LifecycleMarker, MarkerCompletion},
     preparation::{PreparationDb, PreparationOutcome, PreparationRpc, StartupCancellation, node_fault, prepare},
     synchronization::{CatchupTrigger, Synchronization, SynchronizationError, SynchronizationEvent, SynchronizationRpc},
@@ -29,11 +35,18 @@ use crate::{
 
 /// Complete node-generation capability retained by one processing session.
 pub(crate) trait SessionRpc: PreparationRpc + BlockRpc + VspcRpc + SynchronizationRpc {
+    /// Activates both remote notification subscriptions with this session's fresh endpoints.
+    fn activate_notifications(&self, channels: NotificationChannels) -> impl Future<Output = Result<(), NodeError>> + Send;
+
     /// Disables routing and both remote notification subscriptions.
     fn disable_notifications(&self) -> impl Future<Output = Result<(), NodeError>> + Send;
 }
 
 impl SessionRpc for ValidatedRpcClient {
+    async fn activate_notifications(&self, channels: NotificationChannels) -> Result<(), NodeError> {
+        self.activate_notifications(channels).await
+    }
+
     async fn disable_notifications(&self) -> Result<(), NodeError> {
         self.disable_notifications().await
     }
@@ -84,6 +97,8 @@ pub(crate) struct ProcessingSession<R: SessionRpc = ValidatedRpcClient, D: Sessi
     vspc_events: mpsc::UnboundedReceiver<VspcProcessorEvent>,
     marker: LifecycleMarker,
     synchronization: Synchronization<R>,
+    notification_channels: Option<NotificationChannels>,
+    notification_faults: mpsc::UnboundedReceiver<NotificationFault>,
     startup_cancellation: StartupCancellation,
     state: ProcessingSessionState,
     pp_boundary_sealed: bool,
@@ -98,6 +113,9 @@ impl<R: SessionRpc, D: SessionDb> ProcessingSession<R, D> {
         let (block, block_events) = BlockProcessor::new(mode, rpc.clone(), db.clone(), graph_updates.clone(), persisted_tx);
         let (vspc, vspc_events) = VspcProcessor::new(mode, rpc.clone(), db.clone(), graph_updates.clone(), persisted_rx);
         let synchronization = Synchronization::new(rpc.clone(), block.synthetic_input(), vspc.synthetic_input());
+        let (notification_fault_sender, notification_faults) = mpsc::unbounded_channel();
+        let notification_channels =
+            NotificationChannels::new(block.block_notification_sender(), vspc.notification_sender(), notification_fault_sender);
         Self {
             mode,
             rpc,
@@ -108,9 +126,11 @@ impl<R: SessionRpc, D: SessionDb> ProcessingSession<R, D> {
             vspc_events,
             marker: LifecycleMarker::new(graph_updates),
             synchronization,
+            notification_channels: Some(notification_channels),
+            notification_faults,
             startup_cancellation: StartupCancellation::new(),
             state: ProcessingSessionState::Inert,
-            pp_boundary_sealed: false,
+            pp_boundary_sealed: mode == RecoveryMode::Resync,
             pending_catchup: None,
             pending_event: None,
         }
@@ -191,6 +211,11 @@ impl<R: SessionRpc, D: SessionDb> ProcessingSession<R, D> {
             return None;
         }
         loop {
+            if let Some(trigger) = self.pending_catchup.take()
+                && let Err(fault) = self.enter_catchup(trigger).await
+            {
+                return Some(ProcessingSessionEvent::Fault(fault));
+            }
             let marker_completion_pending = self.marker.completion_pending();
             tokio::select! {
                 completion = self.marker.completion(), if marker_completion_pending => {
@@ -205,9 +230,18 @@ impl<R: SessionRpc, D: SessionDb> ProcessingSession<R, D> {
                 }
                 event = self.block_events.recv() => return self.handle_block_event(event),
                 event = self.vspc_events.recv() => return self.handle_vspc_event(event),
+                fault = self.notification_faults.recv() => {
+                    return Some(ProcessingSessionEvent::Fault(match fault {
+                        Some(fault) => notification_fault(fault),
+                        None => node_fault(NodeError::GenerationLost),
+                    }));
+                }
                 event = self.synchronization.next_event() => {
                     match event {
                         Some(SynchronizationEvent::CatchupReady(trigger)) => {
+                            if !self.pp_boundary_sealed {
+                                return Some(ProcessingSessionEvent::Fault(premature_catchup()));
+                            }
                             assert!(self.pending_catchup.replace(trigger).is_none(), "synchronization reports Catchup eligibility once");
                             continue;
                         }
@@ -221,6 +255,22 @@ impl<R: SessionRpc, D: SessionDb> ProcessingSession<R, D> {
                 }
             }
         }
+    }
+
+    async fn enter_catchup(&mut self, trigger: CatchupTrigger) -> Result<(), ComponentFault> {
+        marker_handoff(self.marker.publish_catchup())?;
+        self.vspc.catchup(trigger.lower_bound).map_err(vspc_control)?;
+        self.block.catchup(trigger.lower_bound.id()).map_err(block_control)?;
+        let channels = self.notification_channels.take().expect("Catchup installs this session's notification endpoints exactly once");
+        self.rpc.activate_notifications(channels).await.map_err(node_fault)?;
+        self.synchronization.activate_catchup().map_err(synchronization_control)?;
+        kaspa_core::info!(
+            "ProcessingSession entered Catchup: reason={:?}, lower_bound_hash={}, lower_bound_id={}",
+            trigger.reason,
+            trigger.lower_bound.hash(),
+            trigger.lower_bound.id().get(),
+        );
+        Ok(())
     }
 
     fn handle_block_event(&mut self, event: Option<BlockProcessorEvent>) -> Option<ProcessingSessionEvent> {
@@ -281,22 +331,26 @@ fn synchronization_fault(error: SynchronizationError) -> ComponentFault {
 
 #[cfg(test)]
 mod tests {
-    use std::sync::{
-        Mutex,
-        atomic::{AtomicUsize, Ordering},
-    };
     use std::time::Duration;
+    use std::{
+        collections::VecDeque,
+        sync::{
+            Mutex,
+            atomic::{AtomicUsize, Ordering},
+        },
+    };
 
     use kaspa_consensus_core::network::{NetworkId, NetworkType};
     use kgi_api_ingress::channel::graph_update_channel;
     use kgi_model::{
         block::{
-            BlockHash, BlockPresence, BlueWork, CompactId, ConsensusOrder, MaterializedSyncAnchor, ValidatedNodeBlock,
-            ValidatedRecoveryHeader, VspcPoint,
+            BlockCoordinate, BlockHash, BlockPresence, BlueWork, CompactId, ConsensusOrder, MaterializedSyncAnchor,
+            ValidatedNodeBlock, ValidatedRecoveryHeader, VspcPoint,
         },
         lifecycle::{FaultDisposition, FaultKind, OwnershipFault},
-        vspc::ReadyVspcChange,
+        vspc::{ReadyVspcChange, VspcChange},
     };
+    use kgi_node::rpc::CatchupSinkSample;
     use kgi_storage::{
         error::ProcessingDbError,
         generation::{StoredSessionSnapshot, StoredSessionState, StoredVspcSink},
@@ -315,6 +369,12 @@ mod tests {
         genesis_hash: BlockHash,
         recovery: Mutex<Option<Result<ValidatedRecoveryHeader, NodeError>>>,
         pruning_point: Mutex<Option<Result<ValidatedNodeBlock, NodeError>>>,
+        samples: Mutex<VecDeque<Result<CatchupSinkSample, NodeError>>>,
+        pages: Mutex<VecDeque<Result<Vec<ValidatedNodeBlock>, NodeError>>>,
+        changes: Mutex<VecDeque<Result<VspcChange, NodeError>>>,
+        notification_channels: Mutex<Option<NotificationChannels>>,
+        activation_result: Mutex<Option<Result<(), NodeError>>>,
+        activation_calls: AtomicUsize,
         disable_calls: AtomicUsize,
     }
 
@@ -325,8 +385,29 @@ mod tests {
                 genesis_hash,
                 recovery: Mutex::new(Some(Ok(recovery))),
                 pruning_point: Mutex::new(Some(Ok(pruning_point))),
+                samples: Mutex::new(VecDeque::new()),
+                pages: Mutex::new(VecDeque::new()),
+                changes: Mutex::new(VecDeque::new()),
+                notification_channels: Mutex::new(None),
+                activation_result: Mutex::new(None),
+                activation_calls: AtomicUsize::new(0),
                 disable_calls: AtomicUsize::new(0),
             })
+        }
+
+        fn script_synchronization(
+            &self,
+            samples: impl IntoIterator<Item = Result<CatchupSinkSample, NodeError>>,
+            pages: impl IntoIterator<Item = Result<Vec<ValidatedNodeBlock>, NodeError>>,
+            changes: impl IntoIterator<Item = Result<VspcChange, NodeError>>,
+        ) {
+            self.samples.lock().expect("samples mutex").extend(samples);
+            self.pages.lock().expect("pages mutex").extend(pages);
+            self.changes.lock().expect("changes mutex").extend(changes);
+        }
+
+        fn set_activation_result(&self, result: Result<(), NodeError>) {
+            assert!(self.activation_result.lock().expect("activation-result mutex").replace(result).is_none());
         }
     }
 
@@ -376,21 +457,43 @@ mod tests {
         }
 
         async fn catchup_sink_sample(&self) -> Result<kgi_node::rpc::CatchupSinkSample, NodeError> {
-            std::future::pending().await
+            let result = self.samples.lock().expect("samples mutex").pop_front();
+            match result {
+                Some(result) => result,
+                None => std::future::pending().await,
+            }
         }
 
         async fn get_blocks(&self, _low_hash: BlockHash) -> Result<Vec<ValidatedNodeBlock>, NodeError> {
-            std::future::pending().await
+            let result = self.pages.lock().expect("pages mutex").pop_front();
+            match result {
+                Some(result) => result,
+                None => std::future::pending().await,
+            }
         }
 
         async fn virtual_chain_from(&self, _low_hash: BlockHash) -> Result<kgi_model::vspc::VspcChange, NodeError> {
-            std::future::pending().await
+            let result = self.changes.lock().expect("changes mutex").pop_front();
+            match result {
+                Some(result) => result,
+                None => std::future::pending().await,
+            }
         }
     }
 
     impl SessionRpc for MockRpc {
+        async fn activate_notifications(&self, channels: NotificationChannels) -> Result<(), NodeError> {
+            self.activation_calls.fetch_add(1, Ordering::Relaxed);
+            if let Some(result) = self.activation_result.lock().expect("activation-result mutex").take() {
+                result?;
+            }
+            assert!(self.notification_channels.lock().expect("notification channels mutex").replace(channels).is_none());
+            Ok(())
+        }
+
         async fn disable_notifications(&self) -> Result<(), NodeError> {
             self.disable_calls.fetch_add(1, Ordering::Relaxed);
+            self.notification_channels.lock().expect("notification channels mutex").take();
             Ok(())
         }
     }
@@ -441,7 +544,10 @@ mod tests {
         }
 
         async fn block_presence(&self, _hash: BlockHash) -> Result<BlockPresence, ProcessingDbError> {
-            panic!("an inert session performs no block lookup")
+            Ok(BlockPresence::Materialized {
+                id: CompactId::new(20).expect("positive ID"),
+                coordinate: BlockCoordinate::new(1, 0).expect("valid coordinate"),
+            })
         }
 
         async fn materialize_block(
@@ -467,6 +573,29 @@ mod tests {
 
     fn hash(byte: u8) -> BlockHash {
         BlockHash::from_bytes([byte; 32])
+    }
+
+    fn synchronization_block(byte: u8) -> ValidatedNodeBlock {
+        ValidatedNodeBlock {
+            hash: hash(byte),
+            selected_parent: hash(byte.saturating_sub(1)),
+            direct_parents: vec![hash(byte.saturating_sub(1))],
+            blue_merge_set: Vec::new(),
+            red_merge_set: Vec::new(),
+            timestamp: u64::from(byte),
+            daa_score: u64::from(byte),
+            blue_score: u64::from(byte),
+            blue_work: BlueWork::from_u64(u64::from(byte)),
+        }
+    }
+
+    fn script_catchup_trigger(rpc: &MockRpc, anchor_hash: BlockHash) {
+        let sample = CatchupSinkSample { hash: anchor_hash, daa_score: 50 };
+        rpc.script_synchronization(
+            [Ok(sample), Ok(sample)],
+            [Ok(vec![synchronization_block(5)])],
+            [Ok(VspcChange { removed: Arc::from([]), added: Arc::from([hash(6)]) })],
+        );
     }
 
     fn non_genesis_fixture() -> (Arc<MockRpc>, Arc<MockDb>) {
@@ -542,6 +671,83 @@ mod tests {
         assert_eq!(Arc::strong_count(&rpc), 1);
         assert_eq!(Arc::strong_count(&db), 1);
         assert_eq!(graph_updates.recv_update().await, None);
+    }
+
+    #[tokio::test]
+    async fn catchup_handoff_publishes_marker_activates_notifications_and_resumes_the_held_page() {
+        let (rpc, db) = non_genesis_fixture();
+        script_catchup_trigger(&rpc, hash(4));
+        let (producer, mut graph_updates) = graph_update_channel();
+        let mut session = ProcessingSession::new(RecoveryMode::Resync, rpc.clone(), db, producer);
+
+        assert_eq!(session.start().await, ProcessingSessionStartOutcome::Started);
+        assert!(
+            tokio::time::timeout(Duration::from_millis(20), session.next_event()).await.is_err(),
+            "successful Catchup remains an internal session transition"
+        );
+        assert_eq!(rpc.activation_calls.load(Ordering::Relaxed), 1);
+        assert_eq!(graph_updates.recv_update().await, Some(kgi_model::graph_update::GraphUpdate::Catchup));
+
+        session.shutdown().await;
+    }
+
+    #[tokio::test]
+    async fn activation_failure_reports_the_typed_fault_without_resuming_synthetic_dispatch() {
+        let (rpc, db) = non_genesis_fixture();
+        script_catchup_trigger(&rpc, hash(4));
+        rpc.set_activation_result(Err(NodeError::SubscriptionControlFailed { diagnostic: Arc::from("subscription start failed") }));
+        let (producer, mut graph_updates) = graph_update_channel();
+        let mut session = ProcessingSession::new(RecoveryMode::Resync, rpc.clone(), db, producer);
+
+        assert_eq!(session.start().await, ProcessingSessionStartOutcome::Started);
+        let Some(ProcessingSessionEvent::Fault(fault)) = session.next_event().await else {
+            panic!("activation failure must reach the session fault path");
+        };
+        assert_eq!(fault.source, Component::NodeService);
+        assert_eq!(fault.disposition, FaultDisposition::Retry);
+        assert_eq!(fault.kind, FaultKind::SubscriptionControlFailed);
+        assert_eq!(rpc.activation_calls.load(Ordering::Relaxed), 1);
+        assert_eq!(graph_updates.recv_update().await, Some(kgi_model::graph_update::GraphUpdate::Catchup));
+
+        session.shutdown().await;
+    }
+
+    #[tokio::test]
+    async fn graph_receiver_closure_does_not_prevent_catchup_activation() {
+        let (rpc, db) = non_genesis_fixture();
+        script_catchup_trigger(&rpc, hash(4));
+        let (producer, graph_updates) = graph_update_channel();
+        let mut session = ProcessingSession::new(RecoveryMode::Resync, rpc.clone(), db, producer);
+        drop(graph_updates);
+
+        assert_eq!(session.start().await, ProcessingSessionStartOutcome::Started);
+        assert!(
+            tokio::time::timeout(Duration::from_millis(20), session.next_event()).await.is_err(),
+            "graph receiver closure does not create a processing fault"
+        );
+        assert_eq!(rpc.activation_calls.load(Ordering::Relaxed), 1);
+
+        session.shutdown().await;
+    }
+
+    #[tokio::test]
+    async fn catchup_eligibility_before_rebuild_postseal_fails_reconciliation() {
+        let (rpc, db) = non_genesis_fixture();
+        script_catchup_trigger(&rpc, hash(4));
+        let (producer, mut graph_updates) = graph_update_channel();
+        let mut session = ProcessingSession::new(RecoveryMode::Rebuild, rpc.clone(), db, producer);
+
+        assert_eq!(session.start().await, ProcessingSessionStartOutcome::Started);
+        let Some(ProcessingSessionEvent::Fault(fault)) = session.next_event().await else {
+            panic!("premature Catchup must fail the current reconciliation");
+        };
+        assert_eq!(fault.source, Component::ProcessingSession);
+        assert_eq!(fault.disposition, FaultDisposition::Require(RecoveryMode::Resync));
+        assert_eq!(fault.kind, FaultKind::ReconciliationFailed);
+        assert_eq!(rpc.activation_calls.load(Ordering::Relaxed), 0);
+        assert_eq!(graph_updates.try_recv_update(), Err(mpsc::error::TryRecvError::Empty));
+
+        session.shutdown().await;
     }
 
     #[tokio::test]
