@@ -1,7 +1,10 @@
 use std::{
     collections::{HashSet, VecDeque},
     future::Future,
-    sync::Arc,
+    sync::{
+        Arc,
+        atomic::{AtomicBool, Ordering},
+    },
     time::Instant,
 };
 
@@ -17,8 +20,8 @@ use tokio::{sync::mpsc, task::JoinHandle};
 use tokio_util::sync::CancellationToken;
 
 use crate::{
-    block_processor::{BlockSubmissionError, BlockSyntheticInput},
-    vspc_processor::{VspcSubmissionError, VspcSyntheticInput},
+    block_processor::{BlockOverlap, BlockSubmissionError, BlockSyntheticInput},
+    vspc_processor::{VspcOverlap, VspcSubmissionError, VspcSyntheticInput},
 };
 
 /// Normalized node operations consumed by the session synchronization pump.
@@ -130,6 +133,8 @@ pub(super) enum SynchronizationControlError {
     InvalidState,
     /// The synchronization task stopped accepting lifecycle control.
     ControlUnavailable,
+    /// The synchronization task panicked or was cancelled before its Live barrier completed.
+    WorkerJoinFailed,
 }
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
@@ -141,6 +146,8 @@ enum SynchronizationCommand {
 pub(super) enum SynchronizationEvent {
     /// The pump retained a complete page and requires the session's Catchup handoff.
     CatchupReady(CatchupTrigger),
+    /// Both processor overlaps were observed at a complete PostSeal page boundary.
+    LiveReady,
     /// Synchronization ended with a typed active-session failure.
     Failed(SynchronizationError),
 }
@@ -158,22 +165,33 @@ enum SynchronizationTask<R: SynchronizationRpc> {
         pump: Box<SynchronizationPump<R, BlockSyntheticInput, VspcSyntheticInput>>,
         commands: mpsc::UnboundedReceiver<SynchronizationCommand>,
         event_sender: mpsc::UnboundedSender<SynchronizationEvent>,
+        block_overlap: BlockOverlap,
+        vspc_overlap: VspcOverlap,
+        post_seal: Arc<AtomicBool>,
     },
     Launching,
     Running {
         join: JoinHandle<()>,
         catchup_activated: bool,
     },
+    Complete,
 }
 
 impl<R: SynchronizationRpc> Synchronization<R> {
     /// Constructs task ownership and channels without starting RPC or processor work.
-    pub(super) fn new(rpc: Arc<R>, blocks: BlockSyntheticInput, vspc: VspcSyntheticInput) -> Self {
+    pub(super) fn new(
+        rpc: Arc<R>,
+        blocks: BlockSyntheticInput,
+        vspc: VspcSyntheticInput,
+        block_overlap: BlockOverlap,
+        vspc_overlap: VspcOverlap,
+        post_seal: Arc<AtomicBool>,
+    ) -> Self {
         let (event_sender, events) = mpsc::unbounded_channel();
         let (command_sender, commands) = mpsc::unbounded_channel();
         let pump = Box::new(SynchronizationPump::new(rpc, blocks, vspc));
         Self {
-            task: SynchronizationTask::Inert { pump, commands, event_sender },
+            task: SynchronizationTask::Inert { pump, commands, event_sender, block_overlap, vspc_overlap, post_seal },
             commands: command_sender,
             cancellation: CancellationToken::new(),
             events,
@@ -183,7 +201,7 @@ impl<R: SynchronizationRpc> Synchronization<R> {
     /// Starts synchronization from the prepared anchor exactly once.
     pub(super) fn start(&mut self, anchor: MaterializedSyncAnchor) {
         let task = std::mem::replace(&mut self.task, SynchronizationTask::Launching);
-        let SynchronizationTask::Inert { mut pump, mut commands, event_sender } = task else {
+        let SynchronizationTask::Inert { mut pump, mut commands, event_sender, block_overlap, vspc_overlap, post_seal } = task else {
             panic!("synchronization starts exactly once");
         };
         let cancellation = self.cancellation.clone();
@@ -238,14 +256,23 @@ impl<R: SynchronizationRpc> Synchronization<R> {
                     kaspa_core::debug!("ProcessingSession Catchup synchronization cancelled");
                     return;
                 },
-                result = pump.run_catchup(&mut position, &lower_bound) => result,
+                result = pump.run_catchup(&mut position, &lower_bound, &block_overlap, &vspc_overlap, &post_seal) => result,
             };
-            let error = result.expect_err("Catchup synchronization runs until cancellation or failure");
-            kaspa_core::warn!("ProcessingSession Catchup synchronization failed: {error:?}");
-            event_sender
-                .send(SynchronizationEvent::Failed(error))
-                .expect("ProcessingSession retains the synchronization event receiver until joined shutdown");
-            cancellation.cancelled().await;
+            match result {
+                Ok(()) => {
+                    kaspa_core::info!("ProcessingSession synchronization reached the global Live boundary");
+                    event_sender
+                        .send(SynchronizationEvent::LiveReady)
+                        .expect("ProcessingSession retains the synchronization event receiver until joined Live transition");
+                }
+                Err(error) => {
+                    kaspa_core::warn!("ProcessingSession Catchup synchronization failed: {error:?}");
+                    event_sender
+                        .send(SynchronizationEvent::Failed(error))
+                        .expect("ProcessingSession retains the synchronization event receiver until joined shutdown");
+                    cancellation.cancelled().await;
+                }
+            }
         });
         self.task = SynchronizationTask::Running { join, catchup_activated: false };
     }
@@ -263,6 +290,21 @@ impl<R: SynchronizationRpc> Synchronization<R> {
         Ok(())
     }
 
+    /// Joins synthetic production after the task reports the global Live boundary.
+    pub(super) async fn finish_live(&mut self) -> Result<(), SynchronizationControlError> {
+        let SynchronizationTask::Running { join, .. } = &mut self.task else {
+            return Err(SynchronizationControlError::InvalidState);
+        };
+        join.await.map_err(|_| SynchronizationControlError::WorkerJoinFailed)?;
+        self.task = SynchronizationTask::Complete;
+        Ok(())
+    }
+
+    /// Returns whether synchronization can still produce a session event.
+    pub(super) fn event_pending(&self) -> bool {
+        matches!(self.task, SynchronizationTask::Running { .. })
+    }
+
     /// Waits for the next synchronization conclusion requiring session action.
     pub(super) async fn next_event(&mut self) -> Option<SynchronizationEvent> {
         self.events.recv().await
@@ -277,6 +319,7 @@ impl<R: SynchronizationRpc> Synchronization<R> {
             SynchronizationTask::Running { join, .. } => {
                 let _ = join.await;
             }
+            SynchronizationTask::Complete => {}
         }
         kaspa_core::debug!("ProcessingSession synchronization stopped");
     }
@@ -346,10 +389,24 @@ impl<R: SynchronizationRpc, B: BlockInput, V: VspcInput> SynchronizationPump<R, 
         &mut self,
         position: &mut SynchronizationPosition,
         lower_bound: &VspcPoint,
+        block_overlap: &BlockOverlap,
+        vspc_overlap: &VspcOverlap,
+        post_seal: &AtomicBool,
     ) -> Result<(), SynchronizationError> {
         loop {
             self.advance(position, lower_bound, true).await?;
+            if self.live_ready(block_overlap, vspc_overlap, post_seal) {
+                return Ok(());
+            }
         }
+    }
+
+    fn live_ready(&self, block_overlap: &BlockOverlap, vspc_overlap: &VspcOverlap, post_seal: &AtomicBool) -> bool {
+        self.held_page.is_empty()
+            && self.pending_vspc.is_none()
+            && post_seal.load(Ordering::Acquire)
+            && block_overlap.observed()
+            && vspc_overlap.observed()
     }
 
     async fn advance(
@@ -787,6 +844,51 @@ mod tests {
                 Call::Change(hash(4)),
             ]
         );
+    }
+
+    #[test]
+    fn live_admission_requires_postseal_both_overlaps_and_a_complete_page_boundary() {
+        let (mut pump, _) = pump(10, Vec::new(), Vec::new(), Vec::new());
+        let block_overlap = BlockOverlap::for_test();
+        let vspc_overlap = VspcOverlap::for_test();
+        let post_seal = AtomicBool::new(false);
+
+        assert!(!pump.live_ready(&block_overlap, &vspc_overlap, &post_seal));
+        block_overlap.observe_for_test();
+        assert!(!pump.live_ready(&block_overlap, &vspc_overlap, &post_seal));
+        vspc_overlap.observe_for_test();
+        assert!(!pump.live_ready(&block_overlap, &vspc_overlap, &post_seal));
+        post_seal.store(true, Ordering::Release);
+        assert!(pump.live_ready(&block_overlap, &vspc_overlap, &post_seal));
+
+        pump.held_page.push_back(block(2, 2));
+        assert!(!pump.live_ready(&block_overlap, &vspc_overlap, &post_seal));
+        pump.held_page.clear();
+        pump.pending_vspc = Some(change(&[2], &[]));
+        assert!(!pump.live_ready(&block_overlap, &vspc_overlap, &post_seal));
+        pump.pending_vspc = None;
+        assert!(pump.live_ready(&block_overlap, &vspc_overlap, &post_seal));
+    }
+
+    #[test]
+    fn live_admission_is_independent_of_overlap_arrival_order_and_repetition() {
+        for block_first in [true, false] {
+            let (pump, _) = pump(10, Vec::new(), Vec::new(), Vec::new());
+            let block_overlap = BlockOverlap::for_test();
+            let vspc_overlap = VspcOverlap::for_test();
+            let post_seal = AtomicBool::new(true);
+
+            if block_first {
+                block_overlap.observe_for_test();
+                vspc_overlap.observe_for_test();
+            } else {
+                vspc_overlap.observe_for_test();
+                block_overlap.observe_for_test();
+            }
+            block_overlap.observe_for_test();
+            vspc_overlap.observe_for_test();
+            assert!(pump.live_ready(&block_overlap, &vspc_overlap, &post_seal));
+        }
     }
 
     #[tokio::test]

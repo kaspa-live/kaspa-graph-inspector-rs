@@ -3,7 +3,13 @@ mod marker;
 mod preparation;
 mod synchronization;
 
-use std::{future::Future, sync::Arc};
+use std::{
+    future::Future,
+    sync::{
+        Arc,
+        atomic::{AtomicBool, Ordering},
+    },
+};
 
 use kgi_api_ingress::channel::GraphUpdateProducer;
 use kgi_core::channel::bounded_channel;
@@ -62,6 +68,8 @@ impl SessionDb for ValidatedDbClient {}
 pub(crate) enum ProcessingSessionEvent {
     /// The rebuilding BlockProcessor durably sealed its pruning-point boundary.
     PpBoundarySealed,
+    /// The complete processing session entered its stable Live state.
+    EnteredLive,
     /// A session-owned component produced a typed lifecycle fault.
     Fault(ComponentFault),
 }
@@ -101,8 +109,9 @@ pub(crate) struct ProcessingSession<R: SessionRpc = ValidatedRpcClient, D: Sessi
     notification_faults: mpsc::UnboundedReceiver<NotificationFault>,
     startup_cancellation: StartupCancellation,
     state: ProcessingSessionState,
-    pp_boundary_sealed: bool,
+    post_seal: Arc<AtomicBool>,
     pending_catchup: Option<CatchupTrigger>,
+    pending_live: bool,
     pending_event: Option<ProcessingSessionEvent>,
 }
 
@@ -112,7 +121,15 @@ impl<R: SessionRpc, D: SessionDb> ProcessingSession<R, D> {
         let (persisted_tx, persisted_rx) = bounded_channel::<PersistedBlock>(PROCESSING_DATA_CHANNEL_CAPACITY);
         let (block, block_events) = BlockProcessor::new(mode, rpc.clone(), db.clone(), graph_updates.clone(), persisted_tx);
         let (vspc, vspc_events) = VspcProcessor::new(mode, rpc.clone(), db.clone(), graph_updates.clone(), persisted_rx);
-        let synchronization = Synchronization::new(rpc.clone(), block.synthetic_input(), vspc.synthetic_input());
+        let post_seal = Arc::new(AtomicBool::new(mode == RecoveryMode::Resync));
+        let synchronization = Synchronization::new(
+            rpc.clone(),
+            block.synthetic_input(),
+            vspc.synthetic_input(),
+            block.overlap(),
+            vspc.overlap(),
+            post_seal.clone(),
+        );
         let (notification_fault_sender, notification_faults) = mpsc::unbounded_channel();
         let notification_channels =
             NotificationChannels::new(block.block_notification_sender(), vspc.notification_sender(), notification_fault_sender);
@@ -130,8 +147,9 @@ impl<R: SessionRpc, D: SessionDb> ProcessingSession<R, D> {
             notification_faults,
             startup_cancellation: StartupCancellation::new(),
             state: ProcessingSessionState::Inert,
-            pp_boundary_sealed: mode == RecoveryMode::Resync,
+            post_seal,
             pending_catchup: None,
+            pending_live: false,
             pending_event: None,
         }
     }
@@ -183,7 +201,7 @@ impl<R: SessionRpc, D: SessionDb> ProcessingSession<R, D> {
             let event = self.block_events.try_recv();
             match event {
                 Ok(BlockProcessorEvent::PpBoundarySealed) => {
-                    self.pp_boundary_sealed = true;
+                    self.post_seal.store(true, Ordering::Release);
                     self.pending_event = Some(ProcessingSessionEvent::PpBoundarySealed);
                 }
                 Ok(BlockProcessorEvent::Fault(fault)) => return ProcessingSessionStartOutcome::Failed(fault),
@@ -216,7 +234,16 @@ impl<R: SessionRpc, D: SessionDb> ProcessingSession<R, D> {
             {
                 return Some(ProcessingSessionEvent::Fault(fault));
             }
+            if self.pending_live {
+                let result = self.enter_live().await;
+                self.pending_live = false;
+                return Some(match result {
+                    Ok(()) => ProcessingSessionEvent::EnteredLive,
+                    Err(fault) => ProcessingSessionEvent::Fault(fault),
+                });
+            }
             let marker_completion_pending = self.marker.completion_pending();
+            let synchronization_event_pending = self.synchronization.event_pending();
             tokio::select! {
                 completion = self.marker.completion(), if marker_completion_pending => {
                     match completion {
@@ -236,13 +263,18 @@ impl<R: SessionRpc, D: SessionDb> ProcessingSession<R, D> {
                         None => node_fault(NodeError::GenerationLost),
                     }));
                 }
-                event = self.synchronization.next_event() => {
+                event = self.synchronization.next_event(), if synchronization_event_pending => {
                     match event {
                         Some(SynchronizationEvent::CatchupReady(trigger)) => {
-                            if !self.pp_boundary_sealed {
+                            if !self.post_seal.load(Ordering::Acquire) {
                                 return Some(ProcessingSessionEvent::Fault(premature_catchup()));
                             }
                             assert!(self.pending_catchup.replace(trigger).is_none(), "synchronization reports Catchup eligibility once");
+                            continue;
+                        }
+                        Some(SynchronizationEvent::LiveReady) => {
+                            assert!(!self.pending_live, "synchronization reports Live eligibility once");
+                            self.pending_live = true;
                             continue;
                         }
                         Some(SynchronizationEvent::Failed(error)) => return Some(ProcessingSessionEvent::Fault(synchronization_fault(error))),
@@ -273,10 +305,21 @@ impl<R: SessionRpc, D: SessionDb> ProcessingSession<R, D> {
         Ok(())
     }
 
+    async fn enter_live(&mut self) -> Result<(), ComponentFault> {
+        self.synchronization.finish_live().await.map_err(synchronization_control)?;
+        self.vspc.live().map_err(vspc_control)?;
+        self.block.live().map_err(block_control)?;
+        marker_handoff(self.marker.publish_live())?;
+        kaspa_core::info!("ProcessingSession entered Live");
+        Ok(())
+    }
+
     fn handle_block_event(&mut self, event: Option<BlockProcessorEvent>) -> Option<ProcessingSessionEvent> {
         match event {
-            Some(BlockProcessorEvent::PpBoundarySealed) if self.mode == RecoveryMode::Rebuild && !self.pp_boundary_sealed => {
-                self.pp_boundary_sealed = true;
+            Some(BlockProcessorEvent::PpBoundarySealed)
+                if self.mode == RecoveryMode::Rebuild && !self.post_seal.load(Ordering::Acquire) =>
+            {
+                self.post_seal.store(true, Ordering::Release);
                 Some(ProcessingSessionEvent::PpBoundarySealed)
             }
             Some(BlockProcessorEvent::PpBoundarySealed) => Some(ProcessingSessionEvent::Fault(invalid_lifecycle(
@@ -307,8 +350,9 @@ impl<R: SessionRpc, D: SessionDb> ProcessingSession<R, D> {
             synchronization,
             startup_cancellation,
             state,
-            pp_boundary_sealed,
+            post_seal,
             pending_catchup,
+            pending_live,
             pending_event,
             ..
         } = self;
@@ -317,7 +361,7 @@ impl<R: SessionRpc, D: SessionDb> ProcessingSession<R, D> {
         let (_block_result, _vspc_result) = tokio::join!(block.shutdown(), vspc.shutdown());
         let _ = marker.shutdown().await;
         drop((rpc, db));
-        drop((block_events, vspc_events, startup_cancellation, state, pp_boundary_sealed, pending_catchup, pending_event));
+        drop((block_events, vspc_events, startup_cancellation, state, post_seal, pending_catchup, pending_live, pending_event));
     }
 }
 
@@ -359,10 +403,17 @@ mod tests {
             RebuildFromPruningPointOutcome, ReferencePolicy, ResolveMaterializedIdsError, VspcCommitOutcome,
         },
     };
+    use tokio::sync::Semaphore;
     use tokio_util::sync::CancellationToken;
 
     use super::*;
     use crate::block_processor::DependencyRpc;
+
+    struct GetBlocksGate {
+        call: usize,
+        started: mpsc::UnboundedSender<()>,
+        release: Arc<Semaphore>,
+    }
 
     struct MockRpc {
         network_id: NetworkId,
@@ -376,6 +427,8 @@ mod tests {
         activation_result: Mutex<Option<Result<(), NodeError>>>,
         activation_calls: AtomicUsize,
         disable_calls: AtomicUsize,
+        get_blocks_calls: AtomicUsize,
+        get_blocks_gate: Mutex<Option<GetBlocksGate>>,
     }
 
     impl MockRpc {
@@ -392,6 +445,8 @@ mod tests {
                 activation_result: Mutex::new(None),
                 activation_calls: AtomicUsize::new(0),
                 disable_calls: AtomicUsize::new(0),
+                get_blocks_calls: AtomicUsize::new(0),
+                get_blocks_gate: Mutex::new(None),
             })
         }
 
@@ -408,6 +463,19 @@ mod tests {
 
         fn set_activation_result(&self, result: Result<(), NodeError>) {
             assert!(self.activation_result.lock().expect("activation-result mutex").replace(result).is_none());
+        }
+
+        fn gate_get_blocks_call(&self, call: usize) -> (mpsc::UnboundedReceiver<()>, Arc<Semaphore>) {
+            let (started, observed) = mpsc::unbounded_channel();
+            let release = Arc::new(Semaphore::new(0));
+            assert!(
+                self.get_blocks_gate
+                    .lock()
+                    .expect("GetBlocks gate mutex")
+                    .replace(GetBlocksGate { call, started, release: release.clone() })
+                    .is_none()
+            );
+            (observed, release)
         }
     }
 
@@ -465,6 +533,15 @@ mod tests {
         }
 
         async fn get_blocks(&self, _low_hash: BlockHash) -> Result<Vec<ValidatedNodeBlock>, NodeError> {
+            let call = self.get_blocks_calls.fetch_add(1, Ordering::Relaxed) + 1;
+            let gate = {
+                let mut configured = self.get_blocks_gate.lock().expect("GetBlocks gate mutex");
+                if configured.as_ref().is_some_and(|gate| gate.call == call) { configured.take() } else { None }
+            };
+            if let Some(gate) = gate {
+                let _ = gate.started.send(());
+                gate.release.acquire().await.expect("GetBlocks release gate remains open").forget();
+            }
             let result = self.pages.lock().expect("pages mutex").pop_front();
             match result {
                 Some(result) => result,
@@ -560,12 +637,25 @@ mod tests {
     }
 
     impl VspcDatabase for MockDb {
-        async fn resolve_materialized_ids(&self, _hashes: &[BlockHash]) -> Result<Box<[CompactId]>, ResolveMaterializedIdsError> {
-            panic!("an inert session performs no VSPC lookup")
+        async fn resolve_materialized_ids(&self, hashes: &[BlockHash]) -> Result<Box<[CompactId]>, ResolveMaterializedIdsError> {
+            Ok(hashes
+                .iter()
+                .map(|member| {
+                    let value = if *member == self.genesis_hash {
+                        1
+                    } else if *member == hash(4) {
+                        9
+                    } else {
+                        20
+                    };
+                    CompactId::new(value).expect("mock IDs are positive")
+                })
+                .collect::<Vec<_>>()
+                .into_boxed_slice())
         }
 
-        async fn apply_vspc_change(&self, _change: ReadyVspcChange) -> Result<VspcCommitOutcome, ApplyVspcChangeError> {
-            panic!("an inert session performs no VSPC mutation")
+        async fn apply_vspc_change(&self, change: ReadyVspcChange) -> Result<VspcCommitOutcome, ApplyVspcChangeError> {
+            Ok(VspcCommitOutcome { destination: change.destination, level_snapshots: Arc::from([]) })
         }
     }
 
@@ -585,7 +675,7 @@ mod tests {
             timestamp: u64::from(byte),
             daa_score: u64::from(byte),
             blue_score: u64::from(byte),
-            blue_work: BlueWork::from_u64(u64::from(byte)),
+            blue_work: BlueWork::from_u64(70 + u64::from(byte)),
         }
     }
 
@@ -595,6 +685,18 @@ mod tests {
             [Ok(sample), Ok(sample)],
             [Ok(vec![synchronization_block(5)])],
             [Ok(VspcChange { removed: Arc::from([]), added: Arc::from([hash(6)]) })],
+        );
+    }
+
+    fn script_live_transition(rpc: &MockRpc, anchor_hash: BlockHash) {
+        let sample = CatchupSinkSample { hash: anchor_hash, daa_score: 50 };
+        rpc.script_synchronization(
+            [Ok(sample), Ok(sample)],
+            [Ok(vec![synchronization_block(5)]), Ok(Vec::new())],
+            [
+                Ok(VspcChange { removed: Arc::from([]), added: Arc::from([hash(5)]) }),
+                Ok(VspcChange { removed: Arc::from([]), added: Arc::from([]) }),
+            ],
         );
     }
 
@@ -687,6 +789,56 @@ mod tests {
         );
         assert_eq!(rpc.activation_calls.load(Ordering::Relaxed), 1);
         assert_eq!(graph_updates.recv_update().await, Some(kgi_model::graph_update::GraphUpdate::Catchup));
+
+        session.shutdown().await;
+    }
+
+    #[tokio::test]
+    async fn complete_postseal_overlap_boundary_enters_live_after_joining_synthetic_work() {
+        let (rpc, db) = non_genesis_fixture();
+        script_live_transition(&rpc, hash(4));
+        let (mut second_page_started, release_second_page) = rpc.gate_get_blocks_call(2);
+        let (producer, mut graph_updates) = graph_update_channel();
+        let mut session = ProcessingSession::new(RecoveryMode::Resync, rpc, db, producer);
+        let block_notifications = session.block.block_notification_sender();
+        let vspc_notifications = session.vspc.notification_sender();
+        let block_overlap = session.block.overlap();
+        let vspc_overlap = session.vspc.overlap();
+
+        assert_eq!(session.start().await, ProcessingSessionStartOutcome::Started);
+        let event = tokio::spawn(async move {
+            let event = session.next_event().await;
+            (session, event)
+        });
+        second_page_started.recv().await.expect("synchronization reaches the next complete-page boundary");
+
+        block_notifications.send(synchronization_block(5)).await.expect("overlapping block notification");
+        vspc_notifications
+            .send(VspcChange { removed: Arc::from([]), added: Arc::from([hash(5)]) })
+            .await
+            .expect("overlapping VSPC notification");
+        let overlaps = tokio::time::timeout(Duration::from_secs(1), async {
+            while !block_overlap.observed() || !vspc_overlap.observed() {
+                tokio::task::yield_now().await;
+            }
+        })
+        .await;
+        assert!(
+            overlaps.is_ok(),
+            "both processors establish Catchup overlap: block={}, vspc={}, session_event_finished={}",
+            block_overlap.observed(),
+            vspc_overlap.observed(),
+            event.is_finished(),
+        );
+        release_second_page.add_permits(1);
+
+        let (session, observed) = event.await.expect("session event task");
+        assert_eq!(observed, Some(ProcessingSessionEvent::EnteredLive));
+        let mut updates = Vec::new();
+        while !matches!(updates.last(), Some(kgi_model::graph_update::GraphUpdate::Live)) {
+            updates.push(graph_updates.recv_update().await.expect("Live marker follows Catchup"));
+        }
+        assert_eq!(updates.first(), Some(&kgi_model::graph_update::GraphUpdate::Catchup));
 
         session.shutdown().await;
     }

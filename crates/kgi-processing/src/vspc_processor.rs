@@ -56,6 +56,16 @@ impl VspcOverlap {
     fn observe(&self) {
         self.0.store(true, Ordering::Release);
     }
+
+    #[cfg(test)]
+    pub(crate) fn for_test() -> Self {
+        Self::new()
+    }
+
+    #[cfg(test)]
+    pub(crate) fn observe_for_test(&self) {
+        self.observe();
+    }
 }
 
 #[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]

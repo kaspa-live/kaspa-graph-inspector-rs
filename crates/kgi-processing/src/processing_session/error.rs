@@ -63,6 +63,9 @@ pub(super) fn synchronization_control(error: SynchronizationControlError) -> Com
         SynchronizationControlError::ControlUnavailable => {
             ownership_fault(OwnershipFault::InternalControlPathLost, "synchronization task stopped accepting lifecycle control")
         }
+        SynchronizationControlError::WorkerJoinFailed => {
+            ownership_fault(OwnershipFault::UnexpectedWorkerTermination, "synchronization task could not be joined at Live")
+        }
     }
 }
 
