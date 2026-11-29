@@ -1,6 +1,6 @@
 # Implementation status
 
-Updated 26 November 2026.
+Updated 29 November 2026.
 
 The architecture bootstrap, post-handoff reconciliation, focused-document
 extraction, and two independent losslessness reviews are complete. The focused
@@ -579,12 +579,32 @@ workspace formatting, Cargo check, 684/684 Nextest tests including Docker
 PostgreSQL integration, Cargo doctests, Clippy with warnings denied, and
 `git diff --check`.
 
-Implementation increment 22 is prepared on its dedicated main-based branch.
-Its planned scope is the ProcessingSession-owned normalized GetBlocks/VSPC
-pump, rolling Catchup selection and fallbacks, ordered Catchup handoff and
-notification activation, Catchup synthetic accounting, complete-page overlap
-admission, ordered Live transition, and joined synchronization teardown. The
-work is divided into three cohesive production slices: pump and trigger,
-Catchup activation and dispatch, then Live admission and shutdown. No
-production code for this increment has started. Supervisor and cross-service
-recovery arbitration remain in increment 23.
+Implementation increment 22 is implemented through `6176a13` on its dedicated
+main-based branch and awaits review. ProcessingSession owns one joined
+synchronization child that drives normalized GetBlocks and VSPC pagination,
+retains complete pages and one pending VSPC response, evaluates rolling-marker
+evidence and the settled fallbacks, and preserves exact cursor and destination
+order. Catchup hands its lifecycle marker to the existing worker, applies the
+anchor-derived processor lower bounds, activates the exact RPC generation's
+notification endpoints, and resumes synthetic dispatch only after activation
+succeeds. Its Catchup-only sent-hash index records successful bounded-channel
+acceptance and filters later cross-page repeats.
+
+The synchronization child observes the processors' existing overlap handles
+only after fully dispatching a page and combines them with the session's
+PostSeal latch. Successful admission joins synthetic production before
+ProcessingSession enqueues VSPC Live, Block Live, and the lifecycle-worker Live
+marker in order, then emits `EnteredLive` without waiting for graph-channel
+delivery. Shutdown cancels and joins active synchronization before processor
+and marker teardown, and unexpected synchronization termination retains the
+session's reliable ownership-fault path. Added operational logs cover pump
+start and stop, marker selection and replacement, page and VSPC fetch and
+dispatch summaries, Catchup activation, failures, Live eligibility, and the
+final session transition. Focused tests cover cursor and destination ordering,
+marker refresh and every fallback, held pages, activation outcomes, repeat
+filtering, full-page Live admission, both overlap orders, pending and partial
+page exclusion, marker backpressure, graph-receiver closure, and joined
+terminal ownership. Completion validation passed workspace formatting, Cargo
+check, 700/700 Nextest tests including Docker PostgreSQL integration, Cargo
+doctests, Clippy with warnings denied, and `git diff --check`. Supervisor and
+cross-service recovery arbitration remain in increment 23.
