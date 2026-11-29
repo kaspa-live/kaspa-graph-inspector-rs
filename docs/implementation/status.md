@@ -608,3 +608,9 @@ terminal ownership. Completion validation passed workspace formatting, Cargo
 check, 700/700 Nextest tests including Docker PostgreSQL integration, Cargo
 doctests, Clippy with warnings denied, and `git diff --check`. Supervisor and
 cross-service recovery arbitration remain in increment 23.
+
+The accepted idle-Catchup pacing correction remains to be implemented before
+increment 22 is complete. NodeService must retain the exact validated target
+block interval, and the synchronization pump must use the owner-defined
+deadline instead of immediately polling an unchanged empty VSPC cursor. This
+status note does not redefine that lifecycle contract.

@@ -1469,3 +1469,8 @@ session's consuming shutdown before processor shutdown. Use test-only gated
 RPC futures and the processors' existing bounded channels and overlap handles
 to force page, activation, and Live interleavings; do not introduce
 production-only barriers or sleeps for verification.
+
+Use the shared `kgi-core::timing::Timing` abstraction for the
+processing-lifecycle owner's idle-Catchup next-poll deadline. Production uses
+the monotonic implementation; focused tests advance deterministic time. Do not
+derive the interval from `bps` or add a synchronization-specific clock.

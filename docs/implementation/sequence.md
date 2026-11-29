@@ -177,10 +177,13 @@ to split the implementation into smaller commits.
      complete-page fallbacks independent of the rolling-marker path.
    - Verify exact RPC and enqueue order, normalized anchor handling, multi-page
      cursor progression, VSPC destinations within held pages, suffix retention,
-     empty VSPC results, marker presence and removal, decreasing and excessive
-     DAA gaps, immediate replacement reevaluation, each fallback independently,
-     malformed and opaque RPC results, cancellation, generation loss, channel
-     closure, and cleanup of every in-flight operation.
+     empty VSPC results and the owner-defined idle-Catchup polling deadline,
+     marker presence and removal, decreasing and excessive DAA gaps, immediate
+     replacement reevaluation, each fallback independently, malformed and
+     opaque RPC results, cancellation, generation loss, channel closure, and
+     cleanup of every in-flight operation. Retain the exact validated target
+     block interval in the RPC generation and use the shared timing abstraction
+     for deterministic deadline verification.
    - Apply the
      [process-logging contract](../architecture/overview.md#deployment-and-logging--settled)
      to synchronization-child lifecycle and page boundaries and satisfy its

@@ -185,15 +185,18 @@ Verify the [NodeService contract](node-service.md#nodeservice--settled) and
 4. Consensus parameter resolution uses exact `NetworkId` parameters when
    supported. Mainnet emits no divergence warning. Every non-mainnet profile,
    including supported testnet and simnet, warns with the exact network,
-   parameter source, and all four selected values, then continues. An
+   parameter source, and all five selected values, including the exact retained
+   `target_time_per_block_ms`, then continues. An
    unsupported testnet suffix uses testnet-family defaults. Devnet and simnet
    without an override-params file use their defaults; with the setting they
    parse and apply rusty-kaspa `OverrideParams`. An unreadable, malformed, or
    incompatible explicit file and use of the setting with mainnet or any
    testnet suffix fail configuration without fallback. No path represents the
    selected local values as having been compared with the node. Before any
-   derived rusty-kaspa call, cover accepted target-time bounds `1` and `1000`,
-   rejected values `0` and `1001`, the accepted minimum merge-set limit `2`,
+   derived rusty-kaspa call, cover accepted target-time bounds `1` and `1000`
+   and exact retention of those millisecond values without reconstruction from
+   `bps`; rejected values `0` and `1001`; the accepted minimum merge-set limit
+   `2`;
    rejected smaller limits, and checked failures for the GetBlocks budget,
    VSPC batch size, and raw anticone expression. Also reject a derived
    anticone depth above `MAX_BLUE_SCORE` and assert every accepted Catchup
@@ -679,7 +682,16 @@ Verify the [Catchup trigger](processing-lifecycle.md#catchup-trigger) with:
    `catchup_max_daa_gap`. Catchup must precede dispatch of the complete held
    page only when its VSPC-established marker satisfies the contract.
 4. Independent fixtures for the global-maximum-position fallback, normalized
-   GetBlocks length below three, and empty VSPC V2 page.
+   GetBlocks length below three, and empty VSPC V2 page. For the empty response,
+   use deterministic monotonic time to prove that retained-page dispatch and
+   notification and processor activity continue, while no further VSPC or
+   GetBlocks request occurs before the exact validated target-block deadline.
+   Once the retained page is exhausted, assert that the idle Catchup session
+   requeries VSPC from the unchanged cursor at the deadline and resumes ordinary
+   block-page acquisition. Cover retained-page dispatch consuming the complete
+   interval, Live eligibility observed at the deadline without another RPC,
+   cancellation during the wait, and repeated empty responses establishing
+   successive deadlines from their respective acceptance times.
 5. A material pre-Catchup omission using the existing strict-processing
    `Require(Resync)` path.
 6. The upward seal milestone path from BlockProcessor through ProcessingSession to
