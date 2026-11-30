@@ -12,7 +12,7 @@ use std::{
 };
 
 use kgi_api_ingress::channel::GraphUpdateProducer;
-use kgi_core::channel::bounded_channel;
+use kgi_core::{channel::bounded_channel, timing::Timing};
 use kgi_model::{
     block::PersistedBlock,
     lifecycle::{Component, ComponentFault, RecoveryMode},
@@ -129,6 +129,7 @@ impl<R: SessionRpc, D: SessionDb> ProcessingSession<R, D> {
             block.overlap(),
             vspc.overlap(),
             post_seal.clone(),
+            Timing::production(),
         );
         let (notification_fault_sender, notification_faults) = mpsc::unbounded_channel();
         let notification_channels =
@@ -520,6 +521,10 @@ mod tests {
     }
 
     impl SynchronizationRpc for MockRpc {
+        fn target_time_per_block(&self) -> Duration {
+            Duration::from_millis(100)
+        }
+
         fn catchup_max_daa_gap(&self) -> u64 {
             10
         }

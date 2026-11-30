@@ -2,7 +2,7 @@
 
 use std::{
     sync::{Arc, Mutex},
-    time::Duration,
+    time::{Duration, Instant},
 };
 
 use async_trait::async_trait;
@@ -11,6 +11,11 @@ use rand::{Rng, SeedableRng, rngs::SmallRng};
 /// Asynchronous monotonic delay source.
 #[async_trait]
 pub trait Clock: Send + Sync {
+    /// Returns the current monotonic instant.
+    fn now(&self) -> Instant {
+        Instant::now()
+    }
+
     /// Waits until the requested duration has elapsed.
     async fn sleep(&self, duration: Duration);
 }
@@ -73,9 +78,23 @@ impl Timing {
         Self::new(Arc::new(TokioClock), Arc::new(EqualJitter::from_entropy()))
     }
 
+    /// Returns the current instant from the configured monotonic clock.
+    #[must_use]
+    pub fn now(&self) -> Instant {
+        self.clock.now()
+    }
+
     /// Waits for an exact duration without applying jitter.
     pub async fn sleep(&self, duration: Duration) {
         self.clock.sleep(duration).await;
+    }
+
+    /// Waits until `deadline`, returning immediately when it has elapsed.
+    pub async fn sleep_until(&self, deadline: Instant) {
+        let remaining = deadline.saturating_duration_since(self.clock.now());
+        if !remaining.is_zero() {
+            self.clock.sleep(remaining).await;
+        }
     }
 
     /// Applies the configured jitter policy and waits for the resulting delay.

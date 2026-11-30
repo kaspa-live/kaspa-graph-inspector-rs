@@ -5,9 +5,10 @@ use std::{
         Arc,
         atomic::{AtomicBool, Ordering},
     },
-    time::Instant,
+    time::{Duration, Instant},
 };
 
+use kgi_core::timing::Timing;
 use kgi_model::{
     block::{BlockHash, ConsensusOrder, MaterializedSyncAnchor, ValidatedNodeBlock, VspcPoint},
     vspc::VspcChange,
@@ -26,6 +27,9 @@ use crate::{
 
 /// Normalized node operations consumed by the session synchronization pump.
 pub(crate) trait SynchronizationRpc: Send + Sync + 'static {
+    /// Returns the exact validated target block interval used for idle Catchup pacing.
+    fn target_time_per_block(&self) -> Duration;
+
     /// Returns the validated maximum DAA-score distance used by the rolling Catchup trigger.
     fn catchup_max_daa_gap(&self) -> u64;
 
@@ -40,6 +44,10 @@ pub(crate) trait SynchronizationRpc: Send + Sync + 'static {
 }
 
 impl SynchronizationRpc for ValidatedRpcClient {
+    fn target_time_per_block(&self) -> Duration {
+        Duration::from_millis(self.node_info().consensus.target_time_per_block_ms())
+    }
+
     fn catchup_max_daa_gap(&self) -> u64 {
         self.node_info().consensus.catchup_max_daa_gap()
     }
@@ -186,10 +194,11 @@ impl<R: SynchronizationRpc> Synchronization<R> {
         block_overlap: BlockOverlap,
         vspc_overlap: VspcOverlap,
         post_seal: Arc<AtomicBool>,
+        timing: Timing,
     ) -> Self {
         let (event_sender, events) = mpsc::unbounded_channel();
         let (command_sender, commands) = mpsc::unbounded_channel();
-        let pump = Box::new(SynchronizationPump::new(rpc, blocks, vspc));
+        let pump = Box::new(SynchronizationPump::new(rpc, blocks, vspc, timing));
         Self {
             task: SynchronizationTask::Inert { pump, commands, event_sender, block_overlap, vspc_overlap, post_seal },
             commands: command_sender,
@@ -336,11 +345,12 @@ pub(super) struct SynchronizationPump<R: SynchronizationRpc, B: BlockInput, V: V
     rpc: Arc<R>,
     blocks: B,
     vspc: V,
+    timing: Timing,
     marker: Option<RollingMarker>,
     held_page: VecDeque<ValidatedNodeBlock>,
     held_page_evaluated: bool,
     pending_vspc: Option<VspcChange>,
-    empty_vspc_page: bool,
+    empty_vspc_deadline: Option<Instant>,
     catchup_sent: HashSet<BlockHash>,
 }
 
@@ -357,16 +367,17 @@ impl SynchronizationPosition {
 }
 
 impl<R: SynchronizationRpc, B: BlockInput, V: VspcInput> SynchronizationPump<R, B, V> {
-    pub(super) fn new(rpc: Arc<R>, blocks: B, vspc: V) -> Self {
+    pub(super) fn new(rpc: Arc<R>, blocks: B, vspc: V, timing: Timing) -> Self {
         Self {
             rpc,
             blocks,
             vspc,
+            timing,
             marker: None,
             held_page: VecDeque::new(),
             held_page_evaluated: false,
             pending_vspc: None,
-            empty_vspc_page: false,
+            empty_vspc_deadline: None,
             catchup_sent: HashSet::new(),
         }
     }
@@ -394,6 +405,10 @@ impl<R: SynchronizationRpc, B: BlockInput, V: VspcInput> SynchronizationPump<R, 
         post_seal: &AtomicBool,
     ) -> Result<(), SynchronizationError> {
         loop {
+            self.wait_for_idle_catchup_deadline().await;
+            if self.live_ready(block_overlap, vspc_overlap, post_seal) {
+                return Ok(());
+            }
             self.advance(position, lower_bound, true).await?;
             if self.live_ready(block_overlap, vspc_overlap, post_seal) {
                 return Ok(());
@@ -404,6 +419,7 @@ impl<R: SynchronizationRpc, B: BlockInput, V: VspcInput> SynchronizationPump<R, 
     fn live_ready(&self, block_overlap: &BlockOverlap, vspc_overlap: &VspcOverlap, post_seal: &AtomicBool) -> bool {
         self.held_page.is_empty()
             && self.pending_vspc.is_none()
+            && self.empty_vspc_deadline.is_none()
             && post_seal.load(Ordering::Acquire)
             && block_overlap.observed()
             && vspc_overlap.observed()
@@ -415,9 +431,6 @@ impl<R: SynchronizationRpc, B: BlockInput, V: VspcInput> SynchronizationPump<R, 
         lower_bound: &VspcPoint,
         catchup: bool,
     ) -> Result<Option<CatchupTrigger>, SynchronizationError> {
-        if catchup && self.empty_vspc_page && self.held_page.is_empty() {
-            self.empty_vspc_page = false;
-        }
         self.ensure_vspc_response(position).await?;
         if self.held_page.is_empty() {
             let low_hash = position.block_cursor;
@@ -439,6 +452,17 @@ impl<R: SynchronizationRpc, B: BlockInput, V: VspcInput> SynchronizationPump<R, 
         }
         self.dispatch_through_pending_destination(position, catchup).await?;
         Ok(None)
+    }
+
+    async fn wait_for_idle_catchup_deadline(&mut self) {
+        if !self.held_page.is_empty() || self.pending_vspc.is_some() {
+            return;
+        }
+        let Some(deadline) = self.empty_vspc_deadline else {
+            return;
+        };
+        self.timing.sleep_until(deadline).await;
+        self.empty_vspc_deadline = None;
     }
 
     fn held_page(&self) -> &VecDeque<ValidatedNodeBlock> {
@@ -466,19 +490,25 @@ impl<R: SynchronizationRpc, B: BlockInput, V: VspcInput> SynchronizationPump<R, 
     }
 
     async fn ensure_vspc_response(&mut self, position: &SynchronizationPosition) -> Result<(), SynchronizationError> {
-        if self.pending_vspc.is_some() || self.empty_vspc_page {
+        if self.pending_vspc.is_some() || self.empty_vspc_deadline.is_some() {
             return Ok(());
         }
         let low_hash = position.vspc_cursor;
         let change = self.rpc.virtual_chain_from(low_hash).await?;
+        let empty_deadline = change.added.is_empty().then(|| {
+            self.timing
+                .now()
+                .checked_add(self.rpc.target_time_per_block())
+                .expect("the validated target block interval fits a monotonic deadline")
+        });
         kaspa_core::debug!(
             "ProcessingSession fetched VSPC page: low_hash={}, removed={}, added={}",
             low_hash,
             change.removed.len(),
             change.added.len(),
         );
-        if change.added.is_empty() {
-            self.empty_vspc_page = true;
+        if let Some(deadline) = empty_deadline {
+            self.empty_vspc_deadline = Some(deadline);
             return Ok(());
         }
         self.observe_marker(&change, position);
@@ -527,7 +557,7 @@ impl<R: SynchronizationRpc, B: BlockInput, V: VspcInput> SynchronizationPump<R, 
             break;
         }
 
-        let reason = if self.empty_vspc_page {
+        let reason = if self.empty_vspc_deadline.is_some() {
             Some(CatchupReason::EmptyVspcPage)
         } else if self.held_page.len() < 3 {
             Some(CatchupReason::ShortGetBlocksPage)
@@ -575,7 +605,7 @@ impl<R: SynchronizationRpc, B: BlockInput, V: VspcInput> SynchronizationPump<R, 
         let Some(destination) =
             self.pending_vspc.as_ref().map(|change| *change.added.last().expect("a pending VSPC response has a destination"))
         else {
-            assert!(self.empty_vspc_page, "a nonempty VSPC response supplies a pending destination");
+            assert!(self.empty_vspc_deadline.is_some(), "a nonempty VSPC response supplies a pending destination");
             let examined = self.held_page.len();
             let mut accepted = 0;
             while let Some(block) = self.held_page.pop_front() {
@@ -655,10 +685,16 @@ fn page_global_maximum_precedes_end(page: &VecDeque<ValidatedNodeBlock>) -> bool
 mod tests {
     use std::{
         collections::VecDeque,
-        sync::{Arc, Mutex},
+        sync::{
+            Arc, Mutex,
+            atomic::{AtomicU64, Ordering as AtomicOrdering},
+        },
     };
 
+    use async_trait::async_trait;
+    use kgi_core::timing::{Clock, Jitter};
     use kgi_model::block::{BlueWork, CompactId};
+    use tokio::sync::{mpsc, oneshot};
 
     use super::*;
 
@@ -672,6 +708,7 @@ mod tests {
     }
 
     struct MockRpc {
+        target_time_per_block: Duration,
         max_gap: u64,
         samples: Mutex<VecDeque<Result<CatchupSinkSample, NodeError>>>,
         pages: Mutex<VecDeque<Result<Vec<ValidatedNodeBlock>, NodeError>>>,
@@ -680,6 +717,10 @@ mod tests {
     }
 
     impl SynchronizationRpc for MockRpc {
+        fn target_time_per_block(&self) -> Duration {
+            self.target_time_per_block
+        }
+
         fn catchup_max_daa_gap(&self) -> u64 {
             self.max_gap
         }
@@ -714,6 +755,51 @@ mod tests {
     struct RecordingVspc(Arc<Mutex<Vec<Call>>>);
 
     type TestPump = SynchronizationPump<MockRpc, RecordingBlocks, RecordingVspc>;
+
+    struct SleepRequest {
+        duration: Duration,
+        completion: oneshot::Sender<()>,
+    }
+
+    struct ManualClock {
+        origin: Instant,
+        elapsed_nanos: AtomicU64,
+        sleeps: mpsc::UnboundedSender<SleepRequest>,
+    }
+
+    impl ManualClock {
+        fn advance(&self, duration: Duration) {
+            let nanos = u64::try_from(duration.as_nanos()).expect("test duration fits u64 nanoseconds");
+            self.elapsed_nanos.fetch_add(nanos, AtomicOrdering::Relaxed);
+        }
+    }
+
+    #[async_trait]
+    impl Clock for ManualClock {
+        fn now(&self) -> Instant {
+            self.origin.checked_add(Duration::from_nanos(self.elapsed_nanos.load(AtomicOrdering::Relaxed))).expect("test instant fits")
+        }
+
+        async fn sleep(&self, duration: Duration) {
+            let (completion, acknowledgement) = oneshot::channel();
+            self.sleeps.send(SleepRequest { duration, completion }).expect("sleep observer remains installed");
+            let _ = acknowledgement.await;
+        }
+    }
+
+    struct IdentityJitter;
+
+    impl Jitter for IdentityJitter {
+        fn apply(&self, nominal: Duration) -> Duration {
+            nominal
+        }
+    }
+
+    fn manual_timing() -> (Timing, Arc<ManualClock>, mpsc::UnboundedReceiver<SleepRequest>) {
+        let (sleep_tx, sleep_rx) = mpsc::unbounded_channel();
+        let clock = Arc::new(ManualClock { origin: Instant::now(), elapsed_nanos: AtomicU64::new(0), sleeps: sleep_tx });
+        (Timing::new(clock.clone(), Arc::new(IdentityJitter)), clock, sleep_rx)
+    }
 
     impl VspcInput for RecordingVspc {
         async fn submit(&self, change: VspcChange) -> Result<(), VspcSubmissionError> {
@@ -761,15 +847,26 @@ mod tests {
         pages: Vec<Result<Vec<ValidatedNodeBlock>, NodeError>>,
         changes: Vec<Result<VspcChange, NodeError>>,
     ) -> (TestPump, Arc<Mutex<Vec<Call>>>) {
+        pump_with_timing(max_gap, samples, pages, changes, Timing::production())
+    }
+
+    fn pump_with_timing(
+        max_gap: u64,
+        samples: Vec<Result<CatchupSinkSample, NodeError>>,
+        pages: Vec<Result<Vec<ValidatedNodeBlock>, NodeError>>,
+        changes: Vec<Result<VspcChange, NodeError>>,
+        timing: Timing,
+    ) -> (TestPump, Arc<Mutex<Vec<Call>>>) {
         let calls = Arc::new(Mutex::new(Vec::new()));
         let rpc = Arc::new(MockRpc {
+            target_time_per_block: Duration::from_millis(100),
             max_gap,
             samples: Mutex::new(samples.into()),
             pages: Mutex::new(pages.into()),
             changes: Mutex::new(changes.into()),
             calls: calls.clone(),
         });
-        (SynchronizationPump::new(rpc, RecordingBlocks(calls.clone()), RecordingVspc(calls.clone())), calls)
+        (SynchronizationPump::new(rpc, RecordingBlocks(calls.clone()), RecordingVspc(calls.clone()), timing), calls)
     }
 
     async fn run_until_catchup(pump: &mut TestPump) -> Result<CatchupTrigger, SynchronizationError> {
@@ -843,6 +940,155 @@ mod tests {
                 Call::Block(hash(4)),
                 Call::Change(hash(4)),
             ]
+        );
+    }
+
+    #[tokio::test]
+    async fn empty_vspc_pages_repoll_the_same_cursor_at_successive_deadlines_and_cancel_cleanly() {
+        let terminal_error = NodeError::RpcRequestFailed { diagnostic: Arc::from("unexpected third VSPC request") };
+        let (timing, clock, mut sleeps) = manual_timing();
+        let (mut pump, calls) = pump_with_timing(
+            10,
+            vec![Ok(CatchupSinkSample { hash: hash(9), daa_score: 9 })],
+            vec![Ok(vec![block(2, 2), block(3, 3), block(4, 4)]), Ok(vec![block(5, 5), block(6, 6), block(7, 7)])],
+            vec![Ok(change(&[], &[])), Ok(change(&[], &[])), Err(terminal_error)],
+            timing,
+        );
+        let lower_bound = anchor().point;
+        let mut position = SynchronizationPosition::new(lower_bound.hash());
+        let trigger = pump.run_until_catchup(&mut position, &lower_bound).await.expect("empty-page Catchup");
+        assert_eq!(trigger.reason, CatchupReason::EmptyVspcPage);
+
+        let block_overlap = BlockOverlap::for_test();
+        let vspc_overlap = VspcOverlap::for_test();
+        let post_seal = AtomicBool::new(false);
+        let cancellation = CancellationToken::new();
+        let worker_cancellation = cancellation.clone();
+        let worker = tokio::spawn(async move {
+            let result = tokio::select! {
+                biased;
+                () = worker_cancellation.cancelled() => None,
+                result = pump.run_catchup(&mut position, &lower_bound, &block_overlap, &vspc_overlap, &post_seal) => Some(result),
+            };
+            (result, pump)
+        });
+
+        let first_sleep = sleeps.recv().await.expect("first deadline wait");
+        assert_eq!(first_sleep.duration, Duration::from_millis(100));
+        assert_eq!(
+            *calls.lock().expect("call log"),
+            vec![
+                Call::Sample,
+                Call::Vspc(hash(1)),
+                Call::Blocks(hash(1)),
+                Call::Block(hash(2)),
+                Call::Block(hash(3)),
+                Call::Block(hash(4)),
+            ],
+        );
+        tokio::task::yield_now().await;
+        assert_eq!(calls.lock().expect("call log").iter().filter(|call| matches!(call, Call::Vspc(_))).count(), 1);
+
+        clock.advance(first_sleep.duration);
+        first_sleep.completion.send(()).expect("release first deadline");
+        let second_sleep = sleeps.recv().await.expect("second deadline wait");
+        assert_eq!(second_sleep.duration, Duration::from_millis(100));
+        assert_eq!(
+            calls
+                .lock()
+                .expect("call log")
+                .iter()
+                .filter_map(|call| match call {
+                    Call::Vspc(hash) => Some(*hash),
+                    _ => None,
+                })
+                .collect::<Vec<_>>(),
+            vec![hash(1), hash(1)],
+        );
+        assert_eq!(
+            calls
+                .lock()
+                .expect("call log")
+                .iter()
+                .filter_map(|call| match call {
+                    Call::Blocks(hash) => Some(*hash),
+                    _ => None,
+                })
+                .collect::<Vec<_>>(),
+            vec![hash(1), hash(4)],
+        );
+
+        cancellation.cancel();
+        let (result, _pump) = worker.await.expect("synchronization worker joins");
+        assert_eq!(result, None);
+        tokio::task::yield_now().await;
+        assert_eq!(calls.lock().expect("call log").iter().filter(|call| matches!(call, Call::Vspc(_))).count(), 2);
+    }
+
+    #[tokio::test]
+    async fn idle_catchup_enters_live_at_the_deadline_without_another_rpc() {
+        let (timing, clock, mut sleeps) = manual_timing();
+        let (mut pump, calls) = pump_with_timing(
+            10,
+            vec![Ok(CatchupSinkSample { hash: hash(9), daa_score: 9 })],
+            vec![Ok(vec![block(2, 2), block(3, 3), block(4, 4)])],
+            vec![Ok(change(&[], &[]))],
+            timing,
+        );
+        let lower_bound = anchor().point;
+        let mut position = SynchronizationPosition::new(lower_bound.hash());
+        pump.run_until_catchup(&mut position, &lower_bound).await.expect("empty-page Catchup");
+
+        let block_overlap = BlockOverlap::for_test();
+        block_overlap.observe_for_test();
+        let vspc_overlap = VspcOverlap::for_test();
+        vspc_overlap.observe_for_test();
+        let post_seal = AtomicBool::new(true);
+        let worker =
+            tokio::spawn(
+                async move { pump.run_catchup(&mut position, &lower_bound, &block_overlap, &vspc_overlap, &post_seal).await },
+            );
+
+        let sleep = sleeps.recv().await.expect("deadline wait");
+        assert_eq!(calls.lock().expect("call log").iter().filter(|call| matches!(call, Call::Vspc(_))).count(), 1);
+        clock.advance(sleep.duration);
+        sleep.completion.send(()).expect("release deadline");
+        assert_eq!(worker.await.expect("synchronization worker joins"), Ok(()));
+        assert_eq!(calls.lock().expect("call log").iter().filter(|call| matches!(call, Call::Vspc(_))).count(), 1);
+    }
+
+    #[tokio::test]
+    async fn dispatch_that_consumes_the_interval_repolls_immediately() {
+        let terminal_error = NodeError::RpcRequestFailed { diagnostic: Arc::from("boundary observed") };
+        let (timing, clock, mut sleeps) = manual_timing();
+        let (mut pump, calls) = pump_with_timing(
+            10,
+            vec![Ok(CatchupSinkSample { hash: hash(9), daa_score: 9 })],
+            vec![Ok(vec![block(2, 2), block(3, 3), block(4, 4)])],
+            vec![Ok(change(&[], &[])), Err(terminal_error.clone())],
+            timing,
+        );
+        let lower_bound = anchor().point;
+        let mut position = SynchronizationPosition::new(lower_bound.hash());
+        pump.run_until_catchup(&mut position, &lower_bound).await.expect("empty-page Catchup");
+        clock.advance(Duration::from_millis(100));
+
+        let result = pump
+            .run_catchup(&mut position, &lower_bound, &BlockOverlap::for_test(), &VspcOverlap::for_test(), &AtomicBool::new(false))
+            .await;
+        assert_eq!(result, Err(SynchronizationError::Node(terminal_error)));
+        assert!(matches!(sleeps.try_recv(), Err(mpsc::error::TryRecvError::Empty)));
+        assert_eq!(
+            calls
+                .lock()
+                .expect("call log")
+                .iter()
+                .filter_map(|call| match call {
+                    Call::Vspc(hash) => Some(*hash),
+                    _ => None,
+                })
+                .collect::<Vec<_>>(),
+            vec![hash(1), hash(1)],
         );
     }
 

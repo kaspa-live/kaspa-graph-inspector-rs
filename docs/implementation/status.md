@@ -609,8 +609,13 @@ check, 700/700 Nextest tests including Docker PostgreSQL integration, Cargo
 doctests, Clippy with warnings denied, and `git diff --check`. Supervisor and
 cross-service recovery arbitration remain in increment 23.
 
-The accepted idle-Catchup pacing correction remains to be implemented before
-increment 22 is complete. NodeService must retain the exact validated target
-block interval, and the synchronization pump must use the owner-defined
-deadline instead of immediately polling an unchanged empty VSPC cursor. This
-status note does not redefine that lifecycle contract.
+The idle-Catchup pacing correction is implemented. `KgiConsensusParams`
+retains its exact validated target-block milliseconds, the shared timing
+abstraction exposes monotonic deadlines, and the synchronization pump retains
+and observes the owner-defined deadline while preserving its unchanged VSPC
+cursor. Deterministic tests cover no early polling, successive empty-response
+deadlines, cancellation during the wait, Live eligibility at the deadline,
+and dispatch that consumes the interval. Post-correction validation passed
+workspace formatting and check, 703/703 Nextest tests including Docker
+PostgreSQL integration, Cargo doctests, Clippy with warnings denied, and
+`git diff --check`.

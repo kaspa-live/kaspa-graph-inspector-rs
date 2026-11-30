@@ -3023,6 +3023,7 @@ dependencies = [
 name = "kgi-processing"
 version = "0.1.0"
 dependencies = [
+ "async-trait",
  "kaspa-consensus-core",
  "kaspa-core",
  "kgi-api-ingress",
