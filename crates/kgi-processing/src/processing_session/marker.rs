@@ -162,20 +162,41 @@ impl LifecycleMarker {
     pub(super) fn panic_worker(&self) {
         self.commands.send(MarkerCommand::Panic).expect("test marker worker accepts panic command");
     }
+
+    /// Prevents the worker from consuming accepted commands until the returned sender releases it.
+    #[cfg(test)]
+    pub(super) fn gate_worker_execution(&mut self) -> oneshot::Sender<()> {
+        let (release, gate) = oneshot::channel();
+        let task = self.task.as_mut().expect("test execution gate is installed before marker launch");
+        assert!(task.execution_gate.replace(gate).is_none(), "test installs one marker execution gate");
+        release
+    }
 }
 
 struct MarkerTask {
     producer: GraphUpdateProducer,
     commands: mpsc::UnboundedReceiver<MarkerCommand>,
     receiver_closed: Arc<AtomicBool>,
+    #[cfg(test)]
+    execution_gate: Option<oneshot::Receiver<()>>,
 }
 
 impl MarkerTask {
     fn new(producer: GraphUpdateProducer, commands: mpsc::UnboundedReceiver<MarkerCommand>, receiver_closed: Arc<AtomicBool>) -> Self {
-        Self { producer, commands, receiver_closed }
+        Self {
+            producer,
+            commands,
+            receiver_closed,
+            #[cfg(test)]
+            execution_gate: None,
+        }
     }
 
     async fn run(mut self) -> MarkerTaskExit {
+        #[cfg(test)]
+        if let Some(gate) = self.execution_gate.take() {
+            gate.await.expect("test retains the marker execution-gate sender until release");
+        }
         while let Some(command) = self.commands.recv().await {
             let result = match command {
                 MarkerCommand::Catchup => self.producer.publish_catchup(),

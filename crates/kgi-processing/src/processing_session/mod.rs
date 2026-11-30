@@ -816,12 +816,13 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn complete_postseal_overlap_boundary_enters_live_after_joining_synthetic_work() {
+    async fn delayed_marker_execution_does_not_block_live_convergence_or_milestone() {
         let (rpc, db) = non_genesis_fixture();
         script_live_transition(&rpc, hash(4));
         let (mut second_page_started, release_second_page) = rpc.gate_get_blocks_call(2);
         let (producer, mut graph_updates) = graph_update_channel();
         let mut session = ProcessingSession::new(RecoveryMode::Resync, rpc, db, producer);
+        let release_marker = session.marker.gate_worker_execution();
         let block_notifications = session.block.block_notification_sender();
         let vspc_notifications = session.vspc.notification_sender();
         let block_overlap = session.block.overlap();
@@ -856,11 +857,11 @@ mod tests {
 
         let (session, observed) = event.await.expect("session event task");
         assert_eq!(observed, Some(ProcessingSessionEvent::EnteredLive));
-        let mut updates = Vec::new();
-        while !matches!(updates.last(), Some(kgi_model::graph_update::GraphUpdate::Live)) {
-            updates.push(graph_updates.recv_update().await.expect("Live marker follows Catchup"));
-        }
-        assert_eq!(updates.first(), Some(&kgi_model::graph_update::GraphUpdate::Catchup));
+        assert_eq!(graph_updates.try_recv_update(), Err(mpsc::error::TryRecvError::Empty));
+
+        release_marker.send(()).expect("release delayed marker execution");
+        assert_eq!(graph_updates.recv_update().await, Some(kgi_model::graph_update::GraphUpdate::Catchup));
+        assert_eq!(graph_updates.recv_update().await, Some(kgi_model::graph_update::GraphUpdate::Live));
 
         session.shutdown().await;
     }
