@@ -118,6 +118,10 @@ pub(crate) struct ProcessingSession<R: SessionRpc = ValidatedRpcClient, D: Sessi
 impl<R: SessionRpc, D: SessionDb> ProcessingSession<R, D> {
     /// Constructs the complete session graph without launching work.
     pub(crate) fn new(mode: RecoveryMode, rpc: Arc<R>, db: Arc<D>, graph_updates: GraphUpdateProducer) -> Self {
+        Self::with_timing(mode, rpc, db, graph_updates, Timing::production())
+    }
+
+    fn with_timing(mode: RecoveryMode, rpc: Arc<R>, db: Arc<D>, graph_updates: GraphUpdateProducer, timing: Timing) -> Self {
         let (persisted_tx, persisted_rx) = bounded_channel::<PersistedBlock>(PROCESSING_DATA_CHANNEL_CAPACITY);
         let (block, block_events) = BlockProcessor::new(mode, rpc.clone(), db.clone(), graph_updates.clone(), persisted_tx);
         let (vspc, vspc_events) = VspcProcessor::new(mode, rpc.clone(), db.clone(), graph_updates.clone(), persisted_rx);
@@ -129,7 +133,7 @@ impl<R: SessionRpc, D: SessionDb> ProcessingSession<R, D> {
             block.overlap(),
             vspc.overlap(),
             post_seal.clone(),
-            Timing::production(),
+            timing,
         );
         let (notification_fault_sender, notification_faults) = mpsc::unbounded_channel();
         let notification_channels =
@@ -429,11 +433,13 @@ mod tests {
             atomic::{AtomicUsize, Ordering},
         },
         thread::ThreadId,
-        time::Duration,
+        time::{Duration, Instant},
     };
 
+    use async_trait::async_trait;
     use kaspa_consensus_core::network::{NetworkId, NetworkType};
     use kgi_api_ingress::channel::graph_update_channel;
+    use kgi_core::timing::{Clock, Jitter};
     use kgi_model::{
         block::{
             BlockCoordinate, BlockHash, BlockPresence, BlueWork, CompactId, ConsensusOrder, MaterializedSyncAnchor,
@@ -451,7 +457,7 @@ mod tests {
             RebuildFromPruningPointOutcome, ReferencePolicy, ResolveMaterializedIdsError, VspcCommitOutcome,
         },
     };
-    use tokio::sync::Semaphore;
+    use tokio::sync::{Semaphore, oneshot};
     use tokio_util::sync::CancellationToken;
 
     use super::*;
@@ -509,6 +515,43 @@ mod tests {
             .collect()
     }
 
+    struct SleepRequest {
+        duration: Duration,
+        completion: oneshot::Sender<()>,
+    }
+
+    struct ManualClock {
+        now: Instant,
+        sleeps: mpsc::UnboundedSender<SleepRequest>,
+    }
+
+    #[async_trait]
+    impl Clock for ManualClock {
+        fn now(&self) -> Instant {
+            self.now
+        }
+
+        async fn sleep(&self, duration: Duration) {
+            let (completion, acknowledgement) = oneshot::channel();
+            self.sleeps.send(SleepRequest { duration, completion }).expect("sleep observer remains installed");
+            let _ = acknowledgement.await;
+        }
+    }
+
+    struct IdentityJitter;
+
+    impl Jitter for IdentityJitter {
+        fn apply(&self, nominal: Duration) -> Duration {
+            nominal
+        }
+    }
+
+    fn manual_timing() -> (Timing, mpsc::UnboundedReceiver<SleepRequest>) {
+        let (sleep_tx, sleep_rx) = mpsc::unbounded_channel();
+        let clock = Arc::new(ManualClock { now: Instant::now(), sleeps: sleep_tx });
+        (Timing::new(clock, Arc::new(IdentityJitter)), sleep_rx)
+    }
+
     struct GetBlocksGate {
         call: usize,
         started: mpsc::UnboundedSender<()>,
@@ -528,6 +571,7 @@ mod tests {
         activation_calls: AtomicUsize,
         disable_calls: AtomicUsize,
         get_blocks_calls: AtomicUsize,
+        vspc_calls: AtomicUsize,
         get_blocks_gate: Mutex<Option<GetBlocksGate>>,
     }
 
@@ -546,6 +590,7 @@ mod tests {
                 activation_calls: AtomicUsize::new(0),
                 disable_calls: AtomicUsize::new(0),
                 get_blocks_calls: AtomicUsize::new(0),
+                vspc_calls: AtomicUsize::new(0),
                 get_blocks_gate: Mutex::new(None),
             })
         }
@@ -654,6 +699,7 @@ mod tests {
         }
 
         async fn virtual_chain_from(&self, _low_hash: BlockHash) -> Result<kgi_model::vspc::VspcChange, NodeError> {
+            self.vspc_calls.fetch_add(1, Ordering::Relaxed);
             let result = self.changes.lock().expect("changes mutex").pop_front();
             match result {
                 Some(result) => result,
@@ -905,6 +951,67 @@ mod tests {
         assert!(transition.message.len() <= 512, "transition records remain bounded");
 
         session.shutdown().await;
+    }
+
+    #[tokio::test]
+    async fn idle_catchup_deadline_keeps_notification_processors_active_without_repolling() {
+        let (rpc, db) = non_genesis_fixture();
+        rpc.script_synchronization(
+            [Ok(CatchupSinkSample { hash: hash(9), daa_score: 90 })],
+            [Ok(vec![synchronization_block(5), synchronization_block(6), synchronization_block(7)])],
+            [Ok(VspcChange { removed: Arc::from([]), added: Arc::from([]) })],
+        );
+        let (timing, mut sleeps) = manual_timing();
+        let (producer, mut graph_updates) = graph_update_channel();
+        let mut session = ProcessingSession::with_timing(RecoveryMode::Resync, rpc.clone(), db, producer, timing);
+        let block_notifications = session.block.block_notification_sender();
+        let vspc_notifications = session.vspc.notification_sender();
+        let block_overlap = session.block.overlap();
+        let vspc_overlap = session.vspc.overlap();
+
+        assert_eq!(session.start().await, ProcessingSessionStartOutcome::Started);
+        let mut event = Box::pin(session.next_event());
+        let sleep = tokio::select! {
+            request = sleeps.recv() => request.expect("idle Catchup installs its deadline"),
+            observation = &mut event => panic!("idle Catchup remains active instead of reporting {observation:?}"),
+        };
+        let SleepRequest { duration: sleep_duration, completion: sleep_completion } = sleep;
+
+        assert_eq!(sleep_duration, Duration::from_millis(100));
+        assert_eq!(rpc.activation_calls.load(Ordering::Relaxed), 1);
+        assert!(rpc.notification_channels.lock().expect("notification channels mutex").is_some());
+        assert_eq!(rpc.get_blocks_calls.load(Ordering::Relaxed), 1);
+        assert_eq!(rpc.vspc_calls.load(Ordering::Relaxed), 1);
+        assert_eq!(graph_updates.recv_update().await, Some(kgi_model::graph_update::GraphUpdate::Catchup));
+
+        block_notifications.send(synchronization_block(6)).await.expect("block notification remains admitted during idle Catchup");
+        vspc_notifications
+            .send(VspcChange { removed: Arc::from([]), added: Arc::from([hash(5)]) })
+            .await
+            .expect("VSPC notification remains admitted during idle Catchup");
+        let progress = tokio::time::timeout(Duration::from_secs(1), async {
+            while !block_overlap.observed() || !vspc_overlap.observed() {
+                tokio::task::yield_now().await;
+            }
+        })
+        .await;
+        assert!(
+            progress.is_ok(),
+            "both processors continue through the held synchronization deadline: block_overlap={}, vspc_overlap={}",
+            block_overlap.observed(),
+            vspc_overlap.observed(),
+        );
+
+        assert!(
+            tokio::time::timeout(Duration::from_millis(20), &mut event).await.is_err(),
+            "processor activity does not complete the idle synchronization wait"
+        );
+        assert_eq!(rpc.get_blocks_calls.load(Ordering::Relaxed), 1);
+        assert_eq!(rpc.vspc_calls.load(Ordering::Relaxed), 1);
+
+        drop(event);
+        session.shutdown().await;
+        drop(sleep_completion);
     }
 
     #[tokio::test]
