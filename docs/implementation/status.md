@@ -619,3 +619,13 @@ and dispatch that consumes the interval. Post-correction validation passed
 workspace formatting and check, 703/703 Nextest tests including Docker
 PostgreSQL integration, Cargo doctests, Clippy with warnings denied, and
 `git diff --check`.
+
+The queued PP-boundary milestone correction is implemented. Catchup
+classification now rechecks the reliable BlockProcessor event path before
+reporting a premature transition, retains an already-ready Catchup trigger,
+and surfaces the sealing milestone before performing Catchup activation on the
+next session poll. Deterministic tests cover both event arrival orders while
+retaining the genuine no-milestone reconciliation failure. Post-correction
+validation passed workspace formatting and check, 705/705 Nextest tests
+including Docker PostgreSQL integration, Cargo doctests, Clippy with warnings
+denied, and `git diff --check`.

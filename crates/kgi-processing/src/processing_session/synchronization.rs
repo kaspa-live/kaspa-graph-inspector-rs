@@ -314,6 +314,12 @@ impl<R: SynchronizationRpc> Synchronization<R> {
         matches!(self.task, SynchronizationTask::Running { .. })
     }
 
+    /// Returns whether a synchronization result is queued for deterministic session tests.
+    #[cfg(test)]
+    pub(super) fn has_queued_event(&self) -> bool {
+        !self.events.is_empty()
+    }
+
     /// Waits for the next synchronization conclusion requiring session action.
     pub(super) async fn next_event(&mut self) -> Option<SynchronizationEvent> {
         self.events.recv().await

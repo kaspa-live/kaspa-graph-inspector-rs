@@ -268,7 +268,24 @@ impl<R: SessionRpc, D: SessionDb> ProcessingSession<R, D> {
                     match event {
                         Some(SynchronizationEvent::CatchupReady(trigger)) => {
                             if !self.post_seal.load(Ordering::Acquire) {
-                                return Some(ProcessingSessionEvent::Fault(premature_catchup()));
+                                match self.block_events.try_recv() {
+                                    Ok(event) => {
+                                        let observation = self.handle_block_event(Some(event));
+                                        if matches!(observation, Some(ProcessingSessionEvent::PpBoundarySealed)) {
+                                            assert!(
+                                                self.pending_catchup.replace(trigger).is_none(),
+                                                "synchronization reports Catchup eligibility once",
+                                            );
+                                        }
+                                        return observation;
+                                    }
+                                    Err(mpsc::error::TryRecvError::Empty) => {
+                                        return Some(ProcessingSessionEvent::Fault(premature_catchup()));
+                                    }
+                                    Err(mpsc::error::TryRecvError::Disconnected) => {
+                                        return self.handle_block_event(None);
+                                    }
+                                }
                             }
                             assert!(self.pending_catchup.replace(trigger).is_none(), "synchronization reports Catchup eligibility once");
                             continue;
@@ -885,6 +902,52 @@ mod tests {
         assert_eq!(rpc.activation_calls.load(Ordering::Relaxed), 1);
 
         session.shutdown().await;
+    }
+
+    async fn assert_queued_boundary_seal_precedes_catchup(catchup_arrives_first: bool) {
+        let (rpc, db) = non_genesis_fixture();
+        script_catchup_trigger(&rpc, hash(4));
+        let (producer, mut graph_updates) = graph_update_channel();
+        let mut session = ProcessingSession::new(RecoveryMode::Rebuild, rpc.clone(), db, producer);
+
+        assert_eq!(session.start().await, ProcessingSessionStartOutcome::Started);
+        let (seal_sender, seal_events) = mpsc::unbounded_channel();
+        session.block_events = seal_events;
+
+        if !catchup_arrives_first {
+            seal_sender.send(BlockProcessorEvent::PpBoundarySealed).expect("queued PP-boundary milestone");
+        }
+        tokio::time::timeout(Duration::from_secs(1), async {
+            while !session.synchronization.has_queued_event() {
+                tokio::task::yield_now().await;
+            }
+        })
+        .await
+        .expect("synchronization queues Catchup eligibility");
+        if catchup_arrives_first {
+            seal_sender.send(BlockProcessorEvent::PpBoundarySealed).expect("queued PP-boundary milestone");
+        }
+
+        assert_eq!(session.next_event().await, Some(ProcessingSessionEvent::PpBoundarySealed));
+        assert_eq!(graph_updates.try_recv_update(), Err(mpsc::error::TryRecvError::Empty));
+        assert!(
+            tokio::time::timeout(Duration::from_millis(20), session.next_event()).await.is_err(),
+            "Catchup activation remains an internal session transition"
+        );
+        assert_eq!(rpc.activation_calls.load(Ordering::Relaxed), 1);
+        assert_eq!(graph_updates.recv_update().await, Some(kgi_model::graph_update::GraphUpdate::Catchup));
+
+        session.shutdown().await;
+    }
+
+    #[tokio::test]
+    async fn queued_boundary_seal_precedes_later_catchup_eligibility() {
+        assert_queued_boundary_seal_precedes_catchup(false).await;
+    }
+
+    #[tokio::test]
+    async fn queued_boundary_seal_precedes_earlier_catchup_eligibility() {
+        assert_queued_boundary_seal_precedes_catchup(true).await;
     }
 
     #[tokio::test]
