@@ -308,28 +308,48 @@ impl<R: SessionRpc, D: SessionDb> ProcessingSession<R, D> {
     }
 
     async fn enter_catchup(&mut self, trigger: CatchupTrigger) -> Result<(), ComponentFault> {
-        marker_handoff(self.marker.publish_catchup())?;
-        self.vspc.catchup(trigger.lower_bound).map_err(vspc_control)?;
-        self.block.catchup(trigger.lower_bound.id()).map_err(block_control)?;
-        let channels = self.notification_channels.take().expect("Catchup installs this session's notification endpoints exactly once");
-        self.rpc.activate_notifications(channels).await.map_err(node_fault)?;
-        self.synchronization.activate_catchup().map_err(synchronization_control)?;
-        kaspa_core::info!(
-            "ProcessingSession entered Catchup: reason={:?}, lower_bound_hash={}, lower_bound_id={}",
-            trigger.reason,
-            trigger.lower_bound.hash(),
-            trigger.lower_bound.id().get(),
-        );
-        Ok(())
+        let result = async {
+            marker_handoff(self.marker.publish_catchup())?;
+            self.vspc.catchup(trigger.lower_bound).map_err(vspc_control)?;
+            self.block.catchup(trigger.lower_bound.id()).map_err(block_control)?;
+            let channels =
+                self.notification_channels.take().expect("Catchup installs this session's notification endpoints exactly once");
+            self.rpc.activate_notifications(channels).await.map_err(node_fault)?;
+            self.synchronization.activate_catchup().map_err(synchronization_control)?;
+            Ok(())
+        }
+        .await;
+        match &result {
+            Ok(()) => {
+                kaspa_core::info!(
+                    "ProcessingSession recovery_mode={:?} operation=catchup_handoff outcome=success reason={:?} lower_bound_hash={} lower_bound_id={}",
+                    self.mode,
+                    trigger.reason,
+                    trigger.lower_bound.hash(),
+                    trigger.lower_bound.id().get(),
+                );
+            }
+            Err(fault) => log_transition_failure(self.mode, "catchup_handoff", fault),
+        }
+        result
     }
 
     async fn enter_live(&mut self) -> Result<(), ComponentFault> {
-        self.synchronization.finish_live().await.map_err(synchronization_control)?;
-        self.vspc.live().map_err(vspc_control)?;
-        self.block.live().map_err(block_control)?;
-        marker_handoff(self.marker.publish_live())?;
-        kaspa_core::info!("ProcessingSession entered Live");
-        Ok(())
+        let result = async {
+            self.synchronization.finish_live().await.map_err(synchronization_control)?;
+            self.vspc.live().map_err(vspc_control)?;
+            self.block.live().map_err(block_control)?;
+            marker_handoff(self.marker.publish_live())?;
+            Ok(())
+        }
+        .await;
+        match &result {
+            Ok(()) => {
+                kaspa_core::info!("ProcessingSession recovery_mode={:?} operation=live_handoff outcome=success", self.mode,);
+            }
+            Err(fault) => log_transition_failure(self.mode, "live_handoff", fault),
+        }
+        result
     }
 
     fn handle_block_event(&mut self, event: Option<BlockProcessorEvent>) -> Option<ProcessingSessionEvent> {
@@ -383,6 +403,15 @@ impl<R: SessionRpc, D: SessionDb> ProcessingSession<R, D> {
     }
 }
 
+fn log_transition_failure(mode: RecoveryMode, operation: &'static str, fault: &ComponentFault) {
+    kaspa_core::warn!(
+        "ProcessingSession recovery_mode={mode:?} operation={operation} outcome=fault fault_source={:?} fault_disposition={:?} fault_kind={:?}",
+        fault.source,
+        fault.disposition,
+        fault.kind,
+    );
+}
+
 fn synchronization_fault(error: SynchronizationError) -> ComponentFault {
     match error {
         SynchronizationError::Node(error) => node_fault(error),
@@ -393,13 +422,14 @@ fn synchronization_fault(error: SynchronizationError) -> ComponentFault {
 
 #[cfg(test)]
 mod tests {
-    use std::time::Duration;
     use std::{
         collections::VecDeque,
         sync::{
-            Mutex,
+            Mutex, Once,
             atomic::{AtomicUsize, Ordering},
         },
+        thread::ThreadId,
+        time::Duration,
     };
 
     use kaspa_consensus_core::network::{NetworkId, NetworkType};
@@ -426,6 +456,58 @@ mod tests {
 
     use super::*;
     use crate::block_processor::DependencyRpc;
+
+    #[derive(Clone)]
+    struct CapturedLog {
+        level: log::Level,
+        message: String,
+        thread: ThreadId,
+    }
+
+    struct CapturingLogger;
+
+    static CAPTURING_LOGGER: CapturingLogger = CapturingLogger;
+    static CAPTURED_LOGS: Mutex<Vec<CapturedLog>> = Mutex::new(Vec::new());
+    static INSTALL_CAPTURING_LOGGER: Once = Once::new();
+
+    impl log::Log for CapturingLogger {
+        fn enabled(&self, _metadata: &log::Metadata<'_>) -> bool {
+            true
+        }
+
+        fn log(&self, record: &log::Record<'_>) {
+            if self.enabled(record.metadata()) {
+                CAPTURED_LOGS.lock().expect("captured-log mutex").push(CapturedLog {
+                    level: record.level(),
+                    message: record.args().to_string(),
+                    thread: std::thread::current().id(),
+                });
+            }
+        }
+
+        fn flush(&self) {}
+    }
+
+    fn start_log_capture() -> usize {
+        INSTALL_CAPTURING_LOGGER.call_once(|| {
+            log::set_logger(&CAPTURING_LOGGER).expect("processing tests install the global logger once");
+            log::set_max_level(log::LevelFilter::Trace);
+        });
+        CAPTURED_LOGS.lock().expect("captured-log mutex").len()
+    }
+
+    fn current_test_logs_since(start: usize) -> Vec<CapturedLog> {
+        let thread = std::thread::current().id();
+        CAPTURED_LOGS
+            .lock()
+            .expect("captured-log mutex")
+            .get(start..)
+            .expect("capture start remains within the log")
+            .iter()
+            .filter(|record| record.thread == thread)
+            .cloned()
+            .collect()
+    }
 
     struct GetBlocksGate {
         call: usize,
@@ -799,6 +881,7 @@ mod tests {
 
     #[tokio::test]
     async fn catchup_handoff_publishes_marker_activates_notifications_and_resumes_the_held_page() {
+        let capture_start = start_log_capture();
         let (rpc, db) = non_genesis_fixture();
         script_catchup_trigger(&rpc, hash(4));
         let (producer, mut graph_updates) = graph_update_channel();
@@ -811,12 +894,22 @@ mod tests {
         );
         assert_eq!(rpc.activation_calls.load(Ordering::Relaxed), 1);
         assert_eq!(graph_updates.recv_update().await, Some(kgi_model::graph_update::GraphUpdate::Catchup));
+        let records = current_test_logs_since(capture_start);
+        let transitions: Vec<_> =
+            records.iter().filter(|record| record.message.contains("operation=catchup_handoff outcome=success")).collect();
+        assert_eq!(transitions.len(), 1, "successful Catchup emits one operational transition record");
+        let transition = transitions[0];
+        assert_eq!(transition.level, log::Level::Info);
+        assert!(transition.message.starts_with("ProcessingSession "));
+        assert!(transition.message.contains("recovery_mode=Resync"));
+        assert!(transition.message.len() <= 512, "transition records remain bounded");
 
         session.shutdown().await;
     }
 
     #[tokio::test]
     async fn delayed_marker_execution_does_not_block_live_convergence_or_milestone() {
+        let capture_start = start_log_capture();
         let (rpc, db) = non_genesis_fixture();
         script_live_transition(&rpc, hash(4));
         let (mut second_page_started, release_second_page) = rpc.gate_get_blocks_call(2);
@@ -858,6 +951,14 @@ mod tests {
         let (session, observed) = event.await.expect("session event task");
         assert_eq!(observed, Some(ProcessingSessionEvent::EnteredLive));
         assert_eq!(graph_updates.try_recv_update(), Err(mpsc::error::TryRecvError::Empty));
+        let records = current_test_logs_since(capture_start);
+        let transitions: Vec<_> =
+            records.iter().filter(|record| record.message.contains("operation=live_handoff outcome=success")).collect();
+        assert_eq!(transitions.len(), 1, "successful Live handoff emits one operational transition record");
+        assert_eq!(transitions[0].level, log::Level::Info);
+        assert!(transitions[0].message.starts_with("ProcessingSession "));
+        assert!(transitions[0].message.contains("recovery_mode=Resync"));
+        assert!(transitions[0].message.len() <= 512, "transition records remain bounded");
 
         release_marker.send(()).expect("release delayed marker execution");
         assert_eq!(graph_updates.recv_update().await, Some(kgi_model::graph_update::GraphUpdate::Catchup));
@@ -868,9 +969,11 @@ mod tests {
 
     #[tokio::test]
     async fn activation_failure_reports_the_typed_fault_without_resuming_synthetic_dispatch() {
+        let capture_start = start_log_capture();
         let (rpc, db) = non_genesis_fixture();
         script_catchup_trigger(&rpc, hash(4));
-        rpc.set_activation_result(Err(NodeError::SubscriptionControlFailed { diagnostic: Arc::from("subscription start failed") }));
+        let diagnostic = "subscription start failed: postgres://operator:secret@database token=top-secret";
+        rpc.set_activation_result(Err(NodeError::SubscriptionControlFailed { diagnostic: Arc::from(diagnostic) }));
         let (producer, mut graph_updates) = graph_update_channel();
         let mut session = ProcessingSession::new(RecoveryMode::Resync, rpc.clone(), db, producer);
 
@@ -881,8 +984,31 @@ mod tests {
         assert_eq!(fault.source, Component::NodeService);
         assert_eq!(fault.disposition, FaultDisposition::Retry);
         assert_eq!(fault.kind, FaultKind::SubscriptionControlFailed);
+        assert_eq!(
+            fault.diagnostic.as_ref(),
+            format!("notification subscription control failed: {diagnostic}"),
+            "logging does not change the typed fault"
+        );
         assert_eq!(rpc.activation_calls.load(Ordering::Relaxed), 1);
         assert_eq!(graph_updates.recv_update().await, Some(kgi_model::graph_update::GraphUpdate::Catchup));
+        let records = current_test_logs_since(capture_start);
+        assert!(
+            records.iter().all(|record| {
+                !record.message.contains("operator") && !record.message.contains("secret") && !record.message.contains("token")
+            }),
+            "operational records omit unrestricted failure diagnostics"
+        );
+        let transitions: Vec<_> =
+            records.iter().filter(|record| record.message.contains("operation=catchup_handoff outcome=fault")).collect();
+        assert_eq!(transitions.len(), 1, "failed Catchup emits one operational transition record");
+        let transition = transitions[0];
+        assert_eq!(transition.level, log::Level::Warn);
+        assert!(transition.message.starts_with("ProcessingSession "));
+        assert!(transition.message.contains("recovery_mode=Resync"));
+        assert!(transition.message.contains("fault_source=NodeService"));
+        assert!(transition.message.contains("fault_disposition=Retry"));
+        assert!(transition.message.contains("fault_kind=SubscriptionControlFailed"));
+        assert!(transition.message.len() <= 512, "transition records remain bounded");
 
         session.shutdown().await;
     }
