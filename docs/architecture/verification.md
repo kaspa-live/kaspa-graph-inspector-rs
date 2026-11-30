@@ -185,15 +185,18 @@ Verify the [NodeService contract](node-service.md#nodeservice--settled) and
 4. Consensus parameter resolution uses exact `NetworkId` parameters when
    supported. Mainnet emits no divergence warning. Every non-mainnet profile,
    including supported testnet and simnet, warns with the exact network,
-   parameter source, and all four selected values, then continues. An
+   parameter source, and all five selected values, including the exact retained
+   `target_time_per_block_ms`, then continues. An
    unsupported testnet suffix uses testnet-family defaults. Devnet and simnet
    without an override-params file use their defaults; with the setting they
    parse and apply rusty-kaspa `OverrideParams`. An unreadable, malformed, or
    incompatible explicit file and use of the setting with mainnet or any
    testnet suffix fail configuration without fallback. No path represents the
    selected local values as having been compared with the node. Before any
-   derived rusty-kaspa call, cover accepted target-time bounds `1` and `1000`,
-   rejected values `0` and `1001`, the accepted minimum merge-set limit `2`,
+   derived rusty-kaspa call, cover accepted target-time bounds `1` and `1000`
+   and exact retention of those millisecond values without reconstruction from
+   `bps`; rejected values `0` and `1001`; the accepted minimum merge-set limit
+   `2`;
    rejected smaller limits, and checked failures for the GetBlocks budget,
    VSPC batch size, and raw anticone expression. Also reject a derived
    anticone depth above `MAX_BLUE_SCORE` and assert every accepted Catchup
@@ -679,7 +682,16 @@ Verify the [Catchup trigger](processing-lifecycle.md#catchup-trigger) with:
    `catchup_max_daa_gap`. Catchup must precede dispatch of the complete held
    page only when its VSPC-established marker satisfies the contract.
 4. Independent fixtures for the global-maximum-position fallback, normalized
-   GetBlocks length below three, and empty VSPC V2 page.
+   GetBlocks length below three, and empty VSPC V2 page. For the empty response,
+   use deterministic monotonic time to prove that retained-page dispatch and
+   notification and processor activity continue, while no further VSPC or
+   GetBlocks request occurs before the exact validated target-block deadline.
+   Once the retained page is exhausted, assert that the idle Catchup session
+   requeries VSPC from the unchanged cursor at the deadline and resumes ordinary
+   block-page acquisition. Cover retained-page dispatch consuming the complete
+   interval, Live eligibility observed at the deadline without another RPC,
+   cancellation during the wait, and repeated empty responses establishing
+   successive deadlines from their respective acceptance times.
 5. A material pre-Catchup omission using the existing strict-processing
    `Require(Resync)` path.
 6. The upward seal milestone path from BlockProcessor through ProcessingSession to
@@ -2384,6 +2396,35 @@ token. Temporary endpoint unavailability enters the owning service lifecycle
 rather than static configuration failure.
 
 ## Resource isolation and performance
+
+Verify the operational-logging baseline owned by
+[Overview](overview.md#deployment-and-logging--settled) without asserting
+incidental prose. Representative lifecycle, retry, recovery, saturation,
+failure, replacement, and shutdown paths must produce records with their
+stable component context and typed outcome. Exercise representative RPC,
+processor, persistence, cache or encoding, and graph-delivery batches and
+prove each produces one bounded summary rather than normal-severity
+item-proportional output. With deterministic time, prove a long-lived
+component emits accumulated counters and current gauges at the selected fixed
+cadence and does not emit duplicate interval snapshots. Configuration secrets,
+database credentials, authorization values, and unrestricted payloads must be
+absent from successful, failure, debug, and panic-adjacent diagnostics.
+Under the selected severity mapping, ordinary service and session lifecycle
+records must remain observable while routine successful processor and batch
+records are filtered, and abnormal or terminal outcomes must not be weaker
+than their corresponding success path.
+Logging failure or filtering must not change a typed result, lifecycle
+transition, completion barrier, or resource release.
+
+For the browser-side contract owned by
+[Web](web.md#operational-observation--settled), verify publication, SSE, recovery,
+freeze, failure, and shutdown records plus one bounded record for received,
+admitted, rejected, and replayed batches. Large batches must not produce
+normal-severity entry- or mutation-proportional records. Exercise the selected
+client-side severity mapping and aggregate cadence with deterministic time;
+ordinary lifecycle and recovery records must remain observable while routine
+successful batch summaries are filtered. Verify that record filtering or sink
+failure does not alter cursors, replay, view state, or recovery.
 
 API load tests verify the
 [system isolation contract](overview.md#resource-isolation-and-scalability--settled)

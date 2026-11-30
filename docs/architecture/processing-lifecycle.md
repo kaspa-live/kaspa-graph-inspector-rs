@@ -1198,12 +1198,36 @@ capacity stop has at least three normalized blocks, so `< 3` is a one-way
 sink-reaching proof. Evaluate these predicates on the complete page and enter
 Catchup before dispatching it.
 
-An empty VSPC V2 page enters Catchup without moving its cursor. Requery from
-the same cursor at the target block interval; a short nonempty page is not a
-fallback. The rolling marker is the normal path and these fallbacks cover an
-exceptional failure to transition through it. A material omission exposed
-under strict pre-Catchup processing uses the existing `Require(Resync)` fault
-path. The synthetic pump continues through Catchup and observes later reorgs.
+An empty VSPC V2 page enters Catchup without moving its cursor and records a
+monotonic next-poll deadline at its acceptance time plus the exact
+`target_time_per_block_ms` retained by the run's validated RPC generation. The
+retained GetBlocks page continues dispatching normally. Bounded-channel
+backpressure may delay that dispatch, and block and VSPC notifications and
+both processors remain active throughout the interval.
+
+An **idle Catchup session** is a session in Catchup whose synchronization pump
+has accepted an empty VSPC V2 response without advancing its VSPC cursor, has
+completely dispatched its retained GetBlocks page, retains no pending VSPC
+response or destination and no other immediately dispatchable synthetic work,
+but has not satisfied Live eligibility. This term describes the pump state;
+it does not mean that notification routing or either processor is idle.
+
+When the session becomes an idle Catchup session, it requests no further
+GetBlocks page and waits until the recorded deadline. At the deadline it first
+re-evaluates Live eligibility. If Live is eligible, it discards the deadline
+and enters Live without another VSPC request. Otherwise it requeries VSPC from
+the unchanged cursor and resumes the ordinary VSPC and GetBlocks sequence. If
+dispatch of the retained page consumed the interval, this re-evaluation and,
+when still required, the VSPC request occur immediately after dispatch. A
+repeated empty response records a new deadline from that response's own
+acceptance time. A nonempty response supersedes the prior empty-response
+state. Session cancellation interrupts the wait and issues no further RPC.
+
+A short nonempty page is not a fallback. The rolling marker is the normal path
+and these fallbacks cover an exceptional failure to transition through it. A
+material omission exposed under strict pre-Catchup processing uses the
+existing `Require(Resync)` fault path. The synthetic pump continues through
+Catchup and observes later reorgs.
 ProcessingSession must have
 observed BlockProcessor's definitely committed `PpBoundarySealed` event before
 the primary path or a fallback can enter Catchup. Eligibility while still

@@ -134,6 +134,15 @@ to file logging being enabled or disabled. Logger initialization remains a
 later top-crate startup step; the current configuration increment defines only
 the resolved values it will consume.
 
+Production Rust crates issue records through the `kaspa-core` logging facade
+even before the top crate initializes its retained backend. High-frequency
+components keep aggregation state next to the state or mailbox it describes
+and use monotonic elapsed time for bounded-work durations. The shared
+`kgi-core::timing::Timing` capability drives deterministic fixed-cadence waits.
+Select and record the single aggregate cadence when increment 24 implements
+the common emission support; do not give individual components independent
+hard-coded intervals.
+
 Do not use clap's environment-variable integration. Capture the supported
 environment variables once into an explicit input and pass that input, the
 parsed CLI layer, and any parsed TOML layer to the resolver. This makes source
@@ -1416,3 +1425,52 @@ Launch uses the already implemented processor `initialize`, `start`, and
 consuming `shutdown` surfaces. Retain final-launch progress in the session so
 an interrupted or failed startup can consume whichever children actually
 started without inventing a rollback command or reusable actor phase.
+
+## 26 November 2026: ProcessingSession synchronization and Live transition
+
+### Private synchronization child and RPC seam
+
+Place the synchronization implementation in a private
+`processing_session::synchronization` module and keep its complete state under
+the non-reusable `ProcessingSession`. Extend the existing private, statically
+dispatched session RPC adapter with the normalized sink-sample, GetBlocks,
+VSPC, and notification-activation operations already exposed by
+`ValidatedRpcClient`. Tests use the same adapter with deterministic futures;
+do not add a public mock API, boxed futures, or a second response normalizer.
+
+Represent the active synchronization work as one session-owned child with an
+idempotent cancellation capability and retained join ownership. Any internal
+RPC producer tasks remain descendants of that child and are joined through its
+single shutdown boundary. This keeps ProcessingSession's event loop responsive
+without detaching synchronization work or adding another reusable service.
+
+### Pump buffers and Catchup bookkeeping
+
+Keep the held GetBlocks page in a `VecDeque<ValidatedNodeBlock>` so successful
+front dispatch and suffix retention do not shift a vector. Retain at most one
+pending normalized `VspcChange` beside it. Model the rolling sink observation
+with a private small enum and keep the exact Catchup-only sent-hash index in a
+`HashSet<BlockHash>`. These values are local pump bookkeeping, not new shared
+domain types or processor state.
+
+Reuse the processors' existing bounded synthetic senders, Catchup and Live
+commands, and cloneable overlap handles. Create the session notification fault
+mailbox together with the processor destinations, and give the resulting
+`NotificationChannels` directly to the exact session RPC generation during
+activation. Do not add a ProcessingSession relay for ordinary notifications or
+a second overlap synchronization primitive.
+
+### Lifecycle integration and deterministic tests
+
+Translate synchronization completion, fault, and Live admission into the
+existing ProcessingSession event path. Keep marker-worker handoff local and
+nonblocking, while synchronization cancellation and join participate in the
+session's consuming shutdown before processor shutdown. Use test-only gated
+RPC futures and the processors' existing bounded channels and overlap handles
+to force page, activation, and Live interleavings; do not introduce
+production-only barriers or sleeps for verification.
+
+Use the shared `kgi-core::timing::Timing` abstraction for the
+processing-lifecycle owner's idle-Catchup next-poll deadline. Production uses
+the monotonic implementation; focused tests advance deterministic time. Do not
+derive the interval from `bps` or add a synchronization-specific clock.

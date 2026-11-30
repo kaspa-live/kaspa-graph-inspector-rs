@@ -183,6 +183,9 @@ struct ValidatedNodeInfo {
 }
 
 struct KgiConsensusParams {
+    /// Exact validated local block interval retained for synchronization
+    /// pacing; this value is not reconstructed from integer-rounded `bps`.
+    target_time_per_block_ms: u64,
     bps: u64,
     mergeset_size_limit: u64,
     anticone_finalization_depth: u64,
@@ -270,10 +273,13 @@ operations protect the GetBlocks core budget and VSPC V2 added batch premise.
 The checked anticone expression is an admissibility preflight for the pinned
 upstream method, not an independently selected consensus formula.
 
-Only after that preflight, obtain `bps`, `mergeset_size_limit`, and
-`anticone_finalization_depth` from the resolved `Params` through `bps()`,
-`mergeset_size_limit()`, and `anticone_finalization_depth()`. Construct the
-KGI-owned threshold with checked arithmetic:
+Only after that preflight, retain the resolved raw
+`target_time_per_block` as the exact integer millisecond value
+`target_time_per_block_ms`; do not reconstruct it from integer-rounded `bps`.
+Obtain `bps`, `mergeset_size_limit`, and `anticone_finalization_depth` from the
+resolved `Params` through `bps()`, `mergeset_size_limit()`, and
+`anticone_finalization_depth()`. Construct the KGI-owned threshold with checked
+arithmetic:
 
 ```text
 catchup_max_daa_gap = max(
@@ -319,7 +325,7 @@ offending value or arithmetic operands belong in diagnostics and do not drive
 control flow.
 
 Every non-mainnet network emits a divergence warning that logs the exact
-`NetworkId`, the parameter source, and all four `KgiConsensusParams` values,
+`NetworkId`, the parameter source, and all five `KgiConsensusParams` values,
 then processing continues. Mainnet does not emit this warning because the
 official rusty-kaspa daemon rejects parameter overrides there. The
 [PUAR](verification.md#current-puar-result) checks local resolution and values

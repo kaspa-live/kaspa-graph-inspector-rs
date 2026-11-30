@@ -1,11 +1,20 @@
 # Implementation status
 
-Updated 25 November 2026.
+Updated 29 November 2026.
 
 The architecture bootstrap, post-handoff reconciliation, focused-document
 extraction, and two independent losslessness reviews are complete. The focused
 documents named by `docs/architecture/README.md` are the normative KGI v2
 architecture; the superseded handoffs are historical provenance.
+
+Operational logging and browser observation are settled by
+[Overview](../architecture/overview.md#deployment-and-logging--settled) and
+[Web](../architecture/web.md#operational-observation--settled). Increment 22
+and later production work applies the applicable owner as it proceeds.
+Production paths merged through increment 21 still require the explicit
+increment-24 audit and retrofit; current scattered logging calls do not
+constitute completion of that backlog. The remaining implementation choices
+stay in the [deferred register](../decisions/deferred.md).
 
 The implementation foundation is in progress from reviewed architecture
 baseline commit `f2cab146a3633964a69ebcdcb045d4729c657f0a`. The buildable
@@ -545,7 +554,7 @@ Cargo check, 656/656 Nextest tests including Docker PostgreSQL integration and
 real loopback transport coverage, Cargo doctests, Clippy with warnings denied,
 and `git diff --check`.
 
-Implementation increment 21 is implemented on its dedicated main-based branch.
+Implementation increment 21 is implemented and merged through `95cd133`.
 Rebuild preparation passes its startup cancellation capability into one
 cancellation-aware Storage operation and consumes Storage's typed setup
 cancellation or authoritative replacement result without a caller-owned
@@ -569,3 +578,54 @@ and Supervisor remain in increments 22 and 23. Completion validation passed
 workspace formatting, Cargo check, 684/684 Nextest tests including Docker
 PostgreSQL integration, Cargo doctests, Clippy with warnings denied, and
 `git diff --check`.
+
+Implementation increment 22 is implemented through `6176a13` on its dedicated
+main-based branch and awaits review. ProcessingSession owns one joined
+synchronization child that drives normalized GetBlocks and VSPC pagination,
+retains complete pages and one pending VSPC response, evaluates rolling-marker
+evidence and the settled fallbacks, and preserves exact cursor and destination
+order. Catchup hands its lifecycle marker to the existing worker, applies the
+anchor-derived processor lower bounds, activates the exact RPC generation's
+notification endpoints, and resumes synthetic dispatch only after activation
+succeeds. Its Catchup-only sent-hash index records successful bounded-channel
+acceptance and filters later cross-page repeats.
+
+The synchronization child observes the processors' existing overlap handles
+only after fully dispatching a page and combines them with the session's
+PostSeal latch. Successful admission joins synthetic production before
+ProcessingSession enqueues VSPC Live, Block Live, and the lifecycle-worker Live
+marker in order, then emits `EnteredLive` without waiting for graph-channel
+delivery. Shutdown cancels and joins active synchronization before processor
+and marker teardown, and unexpected synchronization termination retains the
+session's reliable ownership-fault path. Added operational logs cover pump
+start and stop, marker selection and replacement, page and VSPC fetch and
+dispatch summaries, Catchup activation, failures, Live eligibility, and the
+final session transition. Focused tests cover cursor and destination ordering,
+marker refresh and every fallback, held pages, activation outcomes, repeat
+filtering, full-page Live admission, both overlap orders, pending and partial
+page exclusion, marker backpressure, graph-receiver closure, and joined
+terminal ownership. Completion validation passed workspace formatting, Cargo
+check, 700/700 Nextest tests including Docker PostgreSQL integration, Cargo
+doctests, Clippy with warnings denied, and `git diff --check`. Supervisor and
+cross-service recovery arbitration remain in increment 23.
+
+The idle-Catchup pacing correction is implemented. `KgiConsensusParams`
+retains its exact validated target-block milliseconds, the shared timing
+abstraction exposes monotonic deadlines, and the synchronization pump retains
+and observes the owner-defined deadline while preserving its unchanged VSPC
+cursor. Deterministic tests cover no early polling, successive empty-response
+deadlines, cancellation during the wait, Live eligibility at the deadline,
+and dispatch that consumes the interval. Post-correction validation passed
+workspace formatting and check, 703/703 Nextest tests including Docker
+PostgreSQL integration, Cargo doctests, Clippy with warnings denied, and
+`git diff --check`.
+
+The queued PP-boundary milestone correction is implemented. Catchup
+classification now rechecks the reliable BlockProcessor event path before
+reporting a premature transition, retains an already-ready Catchup trigger,
+and surfaces the sealing milestone before performing Catchup activation on the
+next session poll. Deterministic tests cover both event arrival orders while
+retaining the genuine no-milestone reconciliation failure. Post-correction
+validation passed workspace formatting and check, 705/705 Nextest tests
+including Docker PostgreSQL integration, Cargo doctests, Clippy with warnings
+denied, and `git diff --check`.

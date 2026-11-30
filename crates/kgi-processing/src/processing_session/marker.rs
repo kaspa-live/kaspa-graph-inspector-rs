@@ -117,9 +117,11 @@ impl LifecycleMarker {
         if self.state != MarkerState::AwaitingCatchup {
             return Err(MarkerHandoffError::InvalidState);
         }
-        self.send(MarkerCommand::Catchup)?;
-        self.state = MarkerState::AwaitingLive;
-        Ok(())
+        let result = self.send(MarkerCommand::Catchup);
+        if matches!(result, Ok(()) | Err(MarkerHandoffError::ReceiverClosed)) {
+            self.state = MarkerState::AwaitingLive;
+        }
+        result
     }
 
     /// Reliably accepts the session's exact-once Live command after Catchup.
@@ -127,9 +129,11 @@ impl LifecycleMarker {
         if self.state != MarkerState::AwaitingLive {
             return Err(MarkerHandoffError::InvalidState);
         }
-        self.send(MarkerCommand::Live)?;
-        self.state = MarkerState::Complete;
-        Ok(())
+        let result = self.send(MarkerCommand::Live);
+        if matches!(result, Ok(()) | Err(MarkerHandoffError::ReceiverClosed)) {
+            self.state = MarkerState::Complete;
+        }
+        result
     }
 
     /// Consumes the worker, drains accepted commands, and joins its task.
@@ -158,20 +162,41 @@ impl LifecycleMarker {
     pub(super) fn panic_worker(&self) {
         self.commands.send(MarkerCommand::Panic).expect("test marker worker accepts panic command");
     }
+
+    /// Prevents the worker from consuming accepted commands until the returned sender releases it.
+    #[cfg(test)]
+    pub(super) fn gate_worker_execution(&mut self) -> oneshot::Sender<()> {
+        let (release, gate) = oneshot::channel();
+        let task = self.task.as_mut().expect("test execution gate is installed before marker launch");
+        assert!(task.execution_gate.replace(gate).is_none(), "test installs one marker execution gate");
+        release
+    }
 }
 
 struct MarkerTask {
     producer: GraphUpdateProducer,
     commands: mpsc::UnboundedReceiver<MarkerCommand>,
     receiver_closed: Arc<AtomicBool>,
+    #[cfg(test)]
+    execution_gate: Option<oneshot::Receiver<()>>,
 }
 
 impl MarkerTask {
     fn new(producer: GraphUpdateProducer, commands: mpsc::UnboundedReceiver<MarkerCommand>, receiver_closed: Arc<AtomicBool>) -> Self {
-        Self { producer, commands, receiver_closed }
+        Self {
+            producer,
+            commands,
+            receiver_closed,
+            #[cfg(test)]
+            execution_gate: None,
+        }
     }
 
     async fn run(mut self) -> MarkerTaskExit {
+        #[cfg(test)]
+        if let Some(gate) = self.execution_gate.take() {
+            gate.await.expect("test retains the marker execution-gate sender until release");
+        }
         while let Some(command) = self.commands.recv().await {
             let result = match command {
                 MarkerCommand::Catchup => self.producer.publish_catchup(),
@@ -304,6 +329,7 @@ mod tests {
         marker.publish_catchup().expect("local handoff precedes receiver-closure observation");
         marker.commands.closed().await;
         assert_eq!(marker.publish_live(), Err(MarkerHandoffError::ReceiverClosed));
+        assert_eq!(marker.publish_live(), Err(MarkerHandoffError::InvalidState));
         marker.shutdown().await.expect("marker shutdown");
     }
 }

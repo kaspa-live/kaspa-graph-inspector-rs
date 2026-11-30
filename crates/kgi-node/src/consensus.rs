@@ -11,6 +11,7 @@ use crate::error::{ConsensusParameter, ConsensusParameterReason, ConsensusResolu
 /// Local consensus values used by KGI recovery algorithms.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub struct KgiConsensusParams {
+    target_time_per_block_ms: u64,
     bps: u64,
     mergeset_size_limit: u64,
     anticone_finalization_depth: u64,
@@ -25,9 +26,10 @@ impl KgiConsensusParams {
 
         if !network_id.is_mainnet() {
             kaspa_core::warn!(
-                "node consensus parameters cannot be verified: network={}, source={}, bps={}, mergeset_size_limit={}, anticone_finalization_depth={}, catchup_max_daa_gap={}",
+                "node consensus parameters cannot be verified: network={}, source={}, target_time_per_block_ms={}, bps={}, mergeset_size_limit={}, anticone_finalization_depth={}, catchup_max_daa_gap={}",
                 network_id,
                 source.as_str(),
+                resolved.target_time_per_block_ms,
                 resolved.bps,
                 resolved.mergeset_size_limit,
                 resolved.anticone_finalization_depth,
@@ -67,7 +69,19 @@ impl KgiConsensusParams {
         let catchup_max_daa_gap = max(thirty_seconds, get_blocks_core_budget);
         require_maximum(ConsensusParameter::CatchupMaxDaaGap, catchup_max_daa_gap, MAX_DAA_SCORE)?;
 
-        Ok(Self { bps, mergeset_size_limit, anticone_finalization_depth, catchup_max_daa_gap })
+        Ok(Self {
+            target_time_per_block_ms: raw.target_time_per_block,
+            bps,
+            mergeset_size_limit,
+            anticone_finalization_depth,
+            catchup_max_daa_gap,
+        })
+    }
+
+    /// Returns the exact validated target block interval in milliseconds.
+    #[must_use]
+    pub const fn target_time_per_block_ms(&self) -> u64 {
+        self.target_time_per_block_ms
     }
 
     /// Returns the assumed blocks per second.
@@ -214,6 +228,7 @@ mod tests {
     fn resolves_mainnet_values_without_override() {
         let params = KgiConsensusParams::resolve(NetworkId::new(NetworkType::Mainnet), None).expect("mainnet parameters");
 
+        assert_eq!(params.target_time_per_block_ms(), 100);
         assert_eq!(params.bps(), 10);
         assert_eq!(params.mergeset_size_limit(), 248);
         assert_eq!(params.anticone_finalization_depth(), 591_258);
@@ -255,6 +270,7 @@ mod tests {
         let params = KgiConsensusParams::resolve(NetworkId::new(NetworkType::Devnet), Some(&path)).expect("override parameters");
         fs::remove_file(path).expect("remove override");
 
+        assert_eq!(params.target_time_per_block_ms(), 20);
         assert_eq!(params.bps(), 50);
         assert_eq!(params.mergeset_size_limit(), 512);
         assert_eq!(params.catchup_max_daa_gap(), 1_500);
@@ -310,6 +326,7 @@ mod tests {
             params.blockrate.mergeset_size_limit = 2;
 
             let resolved = KgiConsensusParams::from_upstream(&params).expect("boundary parameters");
+            assert_eq!(resolved.target_time_per_block_ms(), target_time_per_block);
             assert_eq!(resolved.bps(), 1_000 / target_time_per_block);
             assert_eq!(resolved.mergeset_size_limit(), 2);
         }
